@@ -1,0 +1,122 @@
+[
+  {
+    "package_name": "pydantic",
+    "symbol_path": "pydantic.BaseSettings",
+    "change_type": "removed",
+    "introduced_in_version": "2.0.0",
+    "removed_in_version": "2.0.0",
+    "replacement_symbol": "pydantic_settings.BaseSettings",
+    "details": "BaseSettings moved out of pydantic core into separate pydantic-settings package in v2.",
+    "source_url": "https://docs.pydantic.dev/latest/migration/"
+  },
+  {
+    "package_name": "pydantic",
+    "symbol_path": "pydantic.BaseModel.dict",
+    "change_type": "deprecated",
+    "introduced_in_version": "2.0.0",
+    "removed_in_version": null,
+    "replacement_symbol": "pydantic.BaseModel.model_dump",
+    "details": "BaseModel.dict() was deprecated in v2 in favor of model_dump().",
+    "source_url": "https://docs.pydantic.dev/latest/migration/"
+  },
+  {
+    "package_name": "pydantic",
+    "symbol_path": "pydantic.BaseModel.parse_obj",
+    "change_type": "deprecated",
+    "introduced_in_version": "2.0.0",
+    "removed_in_version": null,
+    "replacement_symbol": "pydantic.BaseModel.model_validate",
+    "details": "BaseModel.parse_obj() was replaced by model_validate() in v2.",
+    "source_url": "https://docs.pydantic.dev/latest/migration/"
+  },
+  {
+    "package_name": "pydantic",
+    "symbol_path": "pydantic.validator",
+    "change_type": "deprecated",
+    "introduced_in_version": "2.0.0",
+    "removed_in_version": null,
+    "replacement_symbol": "pydantic.field_validator",
+    "details": "@validator was deprecated in v2 in favor of @field_validator.",
+    "source_url": "https://docs.pydantic.dev/latest/migration/"
+  },
+  {
+    "package_name": "sqlalchemy",
+    "symbol_path": "sqlalchemy.ext.declarative.declarative_base",
+    "change_type": "deprecated",
+    "introduced_in_version": "2.0.0",
+    "removed_in_version": null,
+    "replacement_symbol": "sqlalchemy.orm.DeclarativeBase",
+    "details": "declarative_base() moved/deprecated in favor of DeclarativeBase class in 2.0.",
+    "source_url": "https://docs.sqlalchemy.org/en/20/changelog/migration_20.html"
+  },
+  {
+    "package_name": "sqlalchemy",
+    "symbol_path": "sqlalchemy.engine.Engine.execute",
+    "change_type": "removed",
+    "introduced_in_version": "2.0.0",
+    "removed_in_version": "2.0.0",
+    "replacement_symbol": "Connection.execute",
+    "details": "Implicit Engine.execute() was removed in SQLAlchemy 2.0.",
+    "source_url": "https://docs.sqlalchemy.org/en/20/changelog/migration_20.html"
+  },
+  {
+    "package_name": "urllib3",
+    "symbol_path": "urllib3.util.retry.Retry.method_whitelist",
+    "change_type": "removed",
+    "introduced_in_version": "2.0.0",
+    "removed_in_version": "2.0.0",
+    "replacement_symbol": "urllib3.util.retry.Retry.allowed_methods",
+    "details": "method_whitelist parameter was removed in urllib3 2.0 in favor of allowed_methods.",
+    "source_url": "https://urllib3.readthedocs.io/en/stable/v2-migration-guide.html"
+  },
+  {
+    "package_name": "fastapi",
+    "symbol_path": "fastapi.FastAPI.on_event",
+    "change_type": "deprecated",
+    "introduced_in_version": "0.93.0",
+    "removed_in_version": null,
+    "replacement_symbol": "lifespan",
+    "details": "@app.on_event('startup'/'shutdown') is deprecated in favor of lifespan async context managers.",
+    "source_url": "https://fastapi.tiangolo.com/advanced/events/"
+  },
+  {
+    "package_name": "numpy",
+    "symbol_path": "numpy.float_",
+    "change_type": "removed",
+    "introduced_in_version": "2.0.0",
+    "removed_in_version": "2.0.0",
+    "replacement_symbol": "numpy.float64",
+    "details": "np.float_ alias was removed in NumPy 2.0.",
+    "source_url": "https://numpy.org/doc/stable/numpy_2_0_migration_guide.html"
+  },
+  {
+    "package_name": "pandas",
+    "symbol_path": "pandas.DataFrame.append",
+    "change_type": "removed",
+    "introduced_in_version": "2.0.0",
+    "removed_in_version": "2.0.0",
+    "replacement_symbol": "pandas.concat",
+    "details": "DataFrame.append() was removed in pandas 2.0.",
+    "source_url": "https://pandas.pydata.org/docs/whatsnew/v2.0.0.html"
+  },
+  {
+    "package_name": "marshmallow",
+    "symbol_path": "marshmallow.Schema.load",
+    "change_type": "behavior_changed",
+    "introduced_in_version": "3.0.0",
+    "removed_in_version": null,
+    "replacement_symbol": "marshmallow.Schema.load",
+    "details": "Schema.load() returns deserialized data directly and raises ValidationError instead of returning (data, errors) tuple.",
+    "source_url": "https://marshmallow.readthedocs.io/en/stable/upgrading.html"
+  },
+  {
+    "package_name": "requests",
+    "symbol_path": "requests.packages.urllib3",
+    "change_type": "deprecated",
+    "introduced_in_version": "2.16.0",
+    "removed_in_version": null,
+    "replacement_symbol": "urllib3",
+    "details": "Direct use of vendored requests.packages.urllib3 is discouraged.",
+    "source_url": "https://requests.readthedocs.io/"
+  }
+]

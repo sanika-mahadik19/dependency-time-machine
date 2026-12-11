@@ -1,0 +1,54 @@
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from environment variables or .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=Path(__file__).resolve().parents[2] / ".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "Dependency Time Machine API"
+    app_version: str = "0.1.0"
+    app_env: Literal["development", "test", "production"] = "development"
+    log_level: str = "INFO"
+
+    database_url: str = "postgresql+psycopg://dtm:dtm_dev_password@localhost:5432/dtm"
+    redis_url: str = "redis://localhost:6379/0"
+    celery_broker_url: str = "redis://localhost:6379/0"
+    celery_result_backend: str = "redis://localhost:6379/1"
+
+    cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+
+    repo_storage_root: Path = Path("./data/repos")
+    sandbox_worktree_root: Path = Path("./data/worktrees")
+    sandbox_image: str = "dtm-python-sandbox:0.1.0"
+    sandbox_timeout_seconds: int = 300
+    sandbox_memory_limit: str = "1536m"
+    sandbox_cpu_limit: float = 1.5
+    sandbox_pids_limit: int = 128
+    sandbox_egress_proxy_url: str = "http://egress-proxy:8888"
+
+    llm_provider: str = "none"
+    llm_model: str = "gemini-2.5-flash"
+    llm_api_key: str = ""
+    llm_timeout_seconds: int = 30
+
+    github_app_id: str = ""
+    github_webhook_secret: str = ""
+    github_private_key_path: str = ""
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return cached application settings."""
+    return Settings()

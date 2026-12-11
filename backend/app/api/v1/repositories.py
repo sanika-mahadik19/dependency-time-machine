@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.db.session import get_db
+from app.models.governance import Job
+from app.models.repository import Repository, Snapshot
+from app.schemas.common import JobAcceptedResponse, PaginatedResponse
+from app.schemas.repository import (
+    RepositoryCreateRequest,
+    RepositoryDetail,
+    RepositoryIngestAccepted,
+    RepositorySummary,
+    SnapshotCreateRequest,
+    SnapshotSummary,
+)
+from app.services.repository_service import (
+    MAX_UPLOAD_BYTES,
+    _safe_extract_zip,
+    create_repository_record,
+)
+from app.workers.celery_app import is_broker_reachable
+from app.workers.tasks import ingest_repository_task
+
+router = APIRouter()
+
+
+def _dispatch_ingest(job: Job, repo: Repository, commits: list[str] | None = None) -> None:
+    if not is_broker_reachable():
+        return
+    try:
+        async_res = ingest_repository_task.delay(str(job.id), str(repo.id), commits)
+        job.celery_task_id = async_res.id
+    except Exception:
+        pass
+
+
+@router.post(
+    "/repositories",
+    response_model=RepositoryIngestAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def register_repository(
+    payload: RepositoryCreateRequest,
+    db: Session = Depends(get_db),
+) -> RepositoryIngestAccepted:
+    """Register a repository via local path or Git URL and enqueue initial ingestion."""
+    repo, job = create_repository_record(
+        db,
+        name=payload.name,
+        source_type=payload.source_type,
+        source_uri=payload.source_uri,
+        test_command=payload.test_command,
+        python_version=payload.python_version,
+    )
+    _dispatch_ingest(job, repo, payload.commits or None)
+    db.commit()
+    return RepositoryIngestAccepted(
+        repository=RepositorySummary.model_validate(repo),
+        job_id=job.id,
+        poll_url=f"/api/v1/jobs/{job.id}",
+    )
+
+
+@router.post(
+    "/repositories/upload",
+    response_model=RepositoryIngestAccepted,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def upload_repository_zip(
+    name: str = Form(..., min_length=1, max_length=255),
+    test_command: str = Form("pytest", min_length=1, max_length=512),
+    python_version: str = Form("3.12", max_length=16),
+    archive: UploadFile = File(...),
+    db: Session = Depends(get_db),
+) -> RepositoryIngestAccepted:
+    """Upload a zipped Python repository and enqueue ingestion."""
+    if not (archive.filename or "").lower().endswith(".zip"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only .zip archives are supported.",
+        )
+
+    raw = await archive.read(MAX_UPLOAD_BYTES + 1)
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="Uploaded ZIP exceeds 50 MB limit.",
+        )
+
+    repo, job = create_repository_record(
+        db,
+        name=name,
+        source_type="zip_upload",
+        source_uri=archive.filename or "upload.zip",
+        test_command=test_command,
+        python_version=python_version,
+    )
+    storage_dir = Path(repo.storage_path)
+    zip_path = storage_dir / "upload.zip"
+    workspace_dir = storage_dir / "workspace"
+    workspace_dir.mkdir(parents=True, exist_ok=True)
+    zip_path.write_bytes(raw)
+    try:
+        _safe_extract_zip(zip_path, workspace_dir)
+    except Exception:
+        shutil.rmtree(storage_dir, ignore_errors=True)
+        db.delete(repo)
+        db.commit()
+        raise
+
+    _dispatch_ingest(job, repo, None)
+    db.commit()
+    return RepositoryIngestAccepted(
+        repository=RepositorySummary.model_validate(repo),
+        job_id=job.id,
+        poll_url=f"/api/v1/jobs/{job.id}",
+    )
+
+
+@router.get("/repositories", response_model=PaginatedResponse[RepositorySummary])
+def list_repositories(
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+) -> PaginatedResponse[RepositorySummary]:
+    total = db.scalar(select(func.count()).select_from(Repository)) or 0
+    rows = db.scalars(
+        select(Repository).order_by(Repository.created_at.desc()).limit(limit).offset(offset)
+    ).all()
+    return PaginatedResponse(
+        items=[RepositorySummary.model_validate(r) for r in rows],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/repositories/{repo_id}", response_model=RepositoryDetail)
+def get_repository(repo_id: UUID, db: Session = Depends(get_db)) -> RepositoryDetail:
+    repo = db.get(Repository, repo_id)
+    if repo is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
+    snaps = db.scalars(
+        select(Snapshot)
+        .where(Snapshot.repository_id == repo_id)
+        .order_by(Snapshot.created_at.desc())
+    ).all()
+    detail = RepositoryDetail.model_validate(repo)
+    detail.snapshots = [SnapshotSummary.model_validate(s) for s in snaps]
+    return detail
+
+
+@router.post(
+    "/repositories/{repo_id}/snapshots",
+    response_model=JobAcceptedResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+def create_snapshots(
+    repo_id: UUID,
+    payload: SnapshotCreateRequest,
+    db: Session = Depends(get_db),
+) -> JobAcceptedResponse:
+    repo = db.get(Repository, repo_id)
+    if repo is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
+    job = Job(
+        job_type="ingest",
+        repository_id=repo.id,
+        status="queued",
+        progress_pct=0,
+        current_step="queued",
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+    _dispatch_ingest(job, repo, payload.commit_shas)
+    db.commit()
+    return JobAcceptedResponse(job_id=job.id, status="queued", poll_url=f"/api/v1/jobs/{job.id}")

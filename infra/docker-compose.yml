@@ -1,0 +1,101 @@
+name: dependency-time-machine
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-dtm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-dtm_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-dtm}
+    ports:
+      - "5432:5432"
+    volumes:
+      - dtm_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dtm} -d ${POSTGRES_DB:-dtm}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - dtm_control
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - dtm_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - dtm_control
+
+  api:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    env_file:
+      - ../.env.example
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dtm}:${POSTGRES_PASSWORD:-dtm_dev_password}@postgres:5432/${POSTGRES_DB:-dtm}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - dtm_control
+
+  worker:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    command: celery -A app.workers.celery_app:celery_app worker --loglevel=info
+    env_file:
+      - ../.env.example
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dtm}:${POSTGRES_PASSWORD:-dtm_dev_password}@postgres:5432/${POSTGRES_DB:-dtm}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - dtm_control
+
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: http://localhost:8000/api/v1
+      BACKEND_INTERNAL_URL: http://api:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      - api
+    networks:
+      - dtm_control
+
+volumes:
+  dtm_pgdata:
+  dtm_redisdata:
+
+networks:
+  dtm_control:
+    driver: bridge
+  dtm_egress_internal:
+    driver: bridge
+    internal: true

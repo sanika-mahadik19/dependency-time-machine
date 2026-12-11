@@ -1,28 +1,43 @@
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
-# Create the FastAPI application
-app = FastAPI(
-    title="Dependency Time Machine",
-    description="An AI-powered dependency upgrade analysis platform",
-    version="1.0.0"
-)
+from app.api.v1.router import api_router
+from app.config import get_settings
 
 
-# Root endpoint
-@app.get("/")
-def home():
-    return {
-        "message": "Welcome to Dependency Time Machine!",
-        "project": "Predictive Software Reliability and Upgrade Intelligence",
-        "status": "Backend is running successfully"
-    }
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Ensure local storage directories exist on API startup."""
+    settings = get_settings()
+    settings.repo_storage_root.mkdir(parents=True, exist_ok=True)
+    settings.sandbox_worktree_root.mkdir(parents=True, exist_ok=True)
+    yield
 
 
-# Health check endpoint
-@app.get("/health")
-def health_check():
-    return {
-        "status": "healthy",
-        "application": "Dependency Time Machine"
-    }
+def create_app() -> FastAPI:
+    """Build and configure the FastAPI application instance."""
+    settings = get_settings()
+    app = FastAPI(
+        title=settings.app_name,
+        version=settings.app_version,
+        lifespan=lifespan,
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.cors_origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    app.include_router(api_router, prefix="/api/v1")
+    return app
+
+
+app = create_app()

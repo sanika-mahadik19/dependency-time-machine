@@ -1,0 +1,300 @@
+from __future__ import annotations
+
+import logging
+import re
+import shutil
+import subprocess
+import uuid
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+
+from fastapi import HTTPException, status
+from packaging.utils import canonicalize_name
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.analyzers.ast_usage_scanner import scan_repository_usages
+from app.analyzers.graph_builder import build_dependency_graph
+from app.analyzers.manifest_parser import parse_repository_manifests
+from app.analyzers.osv_client import query_osv_batch
+from app.analyzers.pypi_client import fetch_pypi_package_info
+from app.analyzers.resolver import resolve_requirements
+from app.config import get_settings
+from app.models.analysis import ApiUsage, VulnerabilityRecord
+from app.models.governance import Job
+from app.models.graph import DependencyEdge, PackageNode
+from app.models.repository import Repository, Snapshot
+
+logger = logging.getLogger(__name__)
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+
+
+def _slugify(name: str) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "repo"
+    return f"{base}-{uuid.uuid4().hex[:6]}"
+
+
+def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
+    """Extract ZIP archive while strictly preventing ZipSlip path traversal."""
+    dest_resolved = dest_dir.resolve()
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        total_uncompressed = sum(info.file_size for info in zf.infolist())
+        if total_uncompressed > MAX_UPLOAD_BYTES * 4:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Archive uncompressed contents exceed safe limit.",
+            )
+        for member in zf.infolist():
+            target = (dest_resolved / member.filename).resolve()
+            if not str(target).startswith(str(dest_resolved)):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Blocked unsafe ZIP entry: {member.filename}",
+                )
+        zf.extractall(dest_resolved)
+
+    # Flatten single top-level directory if zip wrapped everything in one folder
+    entries = [p for p in dest_resolved.iterdir() if p.name != "__MACOSX"]
+    if len(entries) == 1 and entries[0].is_dir():
+        inner = entries[0]
+        for child in inner.iterdir():
+            shutil.move(str(child), str(dest_resolved / child.name))
+        inner.rmdir()
+
+
+def create_repository_record(
+    db: Session,
+    *,
+    name: str,
+    source_type: str,
+    source_uri: str,
+    test_command: str = "pytest",
+    python_version: str = "3.12",
+) -> tuple[Repository, Job]:
+    """Create Repository + queued Job row prior to async ingestion."""
+    settings = get_settings()
+    repo_id = uuid.uuid4()
+    storage_dir = (settings.repo_storage_root / str(repo_id)).resolve()
+    storage_dir.mkdir(parents=True, exist_ok=True)
+
+    repo = Repository(
+        id=repo_id,
+        name=name,
+        slug=_slugify(name),
+        ecosystem="python",
+        source_type=source_type,
+        source_uri=source_uri,
+        storage_path=str(storage_dir),
+        test_command=test_command,
+        python_version=python_version,
+    )
+    job = Job(
+        job_type="ingest",
+        repository_id=repo.id,
+        status="queued",
+        progress_pct=0,
+        current_step="queued",
+    )
+    db.add(repo)
+    db.add(job)
+    db.commit()
+    db.refresh(repo)
+    db.refresh(job)
+    return repo, job
+
+
+def _prepare_repo_checkout(repo: Repository, commit_sha: str | None = None) -> tuple[Path, str, str | None]:
+    """Ensure a clean checkout directory and return `(workdir, commit_sha, commit_message)`."""
+    storage_root = Path(repo.storage_path)
+    checkout_dir = storage_root / "workspace"
+
+    if repo.source_type == "zip_upload":
+        if not checkout_dir.exists():
+            raise RuntimeError("Uploaded archive workspace missing.")
+        sha = commit_sha or "upload-head"
+        return checkout_dir, sha, "Uploaded repository archive"
+
+    if repo.source_type == "local_path":
+        src = Path(repo.source_uri).resolve()
+        if not src.exists():
+            raise FileNotFoundError(f"Local repository path not found: {src}")
+        if checkout_dir.exists():
+            shutil.rmtree(checkout_dir, ignore_errors=True)
+        shutil.copytree(
+            src,
+            checkout_dir,
+            ignore=shutil.ignore_patterns(".venv", "venv", "__pycache__", ".pytest_cache", "node_modules"),
+        )
+    elif repo.source_type == "git_url":
+        if not (checkout_dir / ".git").exists():
+            subprocess.run(
+                ["git", "clone", "--depth", "20", repo.source_uri, str(checkout_dir)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+
+    if (checkout_dir / ".git").exists():
+        if commit_sha:
+            subprocess.run(
+                ["git", "-C", str(checkout_dir), "checkout", "--force", commit_sha],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        sha_proc = subprocess.run(
+            ["git", "-C", str(checkout_dir), "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        msg_proc = subprocess.run(
+            ["git", "-C", str(checkout_dir), "log", "-1", "--pretty=%s"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        return checkout_dir, sha_proc.stdout.strip(), msg_proc.stdout.strip()[:300]
+
+    return checkout_dir, commit_sha or "local-head", "Local directory snapshot"
+
+
+def ingest_snapshot_sync(
+    db: Session,
+    repo: Repository,
+    *,
+    commit_sha: str | None = None,
+    allow_network: bool = True,
+) -> Snapshot:
+    """Run manifest parsing, resolution, NetworkX graph build, AST scan, and OSV/PyPI enrichment."""
+    workdir, resolved_sha, commit_msg = _prepare_repo_checkout(repo, commit_sha)
+
+    existing = db.scalar(
+        select(Snapshot).where(
+            Snapshot.repository_id == repo.id,
+            Snapshot.commit_sha == resolved_sha,
+            Snapshot.analyzer_version == "dtm-0.1.0",
+        )
+    )
+    if existing is not None:
+        return existing
+
+    parsed = parse_repository_manifests(workdir)
+    resolution = resolve_requirements(parsed.requirements, allow_network=allow_network)
+    graph_data = build_dependency_graph(resolution)
+
+    snapshot = Snapshot(
+        repository_id=repo.id,
+        commit_sha=resolved_sha,
+        commit_message=commit_msg,
+        committed_at=datetime.now(UTC),
+        manifest_hashes=parsed.manifest_hashes,
+        lockfile_data={
+            "warnings": parsed.warnings,
+            "resolution_success": resolution.success,
+            "conflicts": resolution.conflicts,
+            "packages": {
+                k: {"version": v.version, "is_direct": v.is_direct, "specifier": v.specifier}
+                for k, v in resolution.packages.items()
+            },
+        },
+        analyzer_version="dtm-0.1.0",
+        status="ready",
+    )
+    db.add(snapshot)
+    db.flush()
+
+    node_map: dict[str, PackageNode] = {}
+    for pkg_name, pkg in resolution.packages.items():
+        pypi_meta = (
+            fetch_pypi_package_info(pkg_name)
+            if (allow_network and pkg.is_direct)
+            else {}
+        )
+        node = PackageNode(
+            snapshot_id=snapshot.id,
+            name=pkg_name,
+            ecosystem="pypi",
+            specifier=pkg.specifier,
+            resolved_version=pkg.version,
+            is_direct=pkg.is_direct,
+            depth=graph_data.depths.get(pkg_name, 1 if pkg.is_direct else 2),
+            pypi_metadata=pypi_meta,
+            source=pkg.source,
+        )
+        db.add(node)
+        node_map[pkg_name] = node
+    db.flush()
+
+    for parent_name, child_name, expr in resolution.edges:
+        child_node = node_map.get(child_name)
+        if child_node is None:
+            continue
+        parent_node = node_map.get(parent_name) if parent_name else None
+        db.add(
+            DependencyEdge(
+                snapshot_id=snapshot.id,
+                parent_node_id=parent_node.id if parent_node else None,
+                child_node_id=child_node.id,
+                constraint_expr=expr[:255],
+                edge_type="direct" if parent_node is None else "transitive",
+            )
+        )
+
+    # AST usage scan
+    known_pkgs = set(node_map.keys()) | {canonicalize_name(r.name) for r in parsed.requirements}
+    usages = scan_repository_usages(workdir, known_packages=known_pkgs or None)
+    for u in usages:
+        db.add(
+            ApiUsage(
+                snapshot_id=snapshot.id,
+                package_name=u.package_name,
+                file_path=u.file_path,
+                line_number=u.line_number,
+                col_offset=u.col_offset,
+                symbol_path=u.symbol_path,
+                usage_kind=u.usage_kind,
+                snippet=u.snippet,
+            )
+        )
+
+    # OSV batch query for resolved packages
+    vuln_count = 0
+    if allow_network:
+        versioned = [
+            (name, node.resolved_version)
+            for name, node in node_map.items()
+            if node.resolved_version
+        ]
+        osv_hits = query_osv_batch(versioned)
+        for pkg_name, vulns in osv_hits.items():
+            node = node_map.get(pkg_name)
+            for v in vulns:
+                vuln_count += 1
+                db.add(
+                    VulnerabilityRecord(
+                        package_node_id=node.id if node else None,
+                        package_name=pkg_name,
+                        advisory_id=v["advisory_id"],
+                        aliases=v["aliases"],
+                        severity=v["severity"],
+                        cvss_score=v["cvss_score"],
+                        affected_ranges=v["affected_ranges"],
+                        fixed_versions=v["fixed_versions"],
+                        summary=v["summary"],
+                    )
+                )
+
+    snapshot.stats = {
+        "node_count": len(node_map),
+        "edge_count": len(resolution.edges),
+        "direct_count": sum(1 for n in node_map.values() if n.is_direct),
+        "api_usage_count": len(usages),
+        "vulnerability_count": vuln_count,
+    }
+    db.commit()
+    db.refresh(snapshot)
+    return snapshot
