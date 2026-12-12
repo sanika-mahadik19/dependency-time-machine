@@ -3,14 +3,16 @@ from __future__ import annotations
 import hashlib
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 
 _REQ_INCLUDE_RE = re.compile(r"^(?:-r|--requirement)\s+(.+)$")
 _CONSTRAINTS_RE = re.compile(r"^(?:-c|--constraint)\s+(.+)$")
+MAX_MANIFEST_BYTES = 10 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,28 @@ class ParsedRequirement:
     source_file: str = ""
     raw_line: str = ""
     is_optional: bool = False
+    is_constraint: bool = False
+    url: str | None = None
+
+
+@dataclass(frozen=True)
+class LockedDependency:
+    name: str
+    specifier: str = ""
+    marker: str | None = None
+    extras: tuple[str, ...] = ()
+    optional: bool = False
+    url: str | None = None
+    optional_extras: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LockedPackage:
+    name: str
+    version: str
+    dependencies: tuple[LockedDependency, ...] = ()
+    requires_python: str = ""
+    source: str = "lockfile"
 
 
 @dataclass
@@ -33,10 +57,21 @@ class ManifestParseResult:
     requirements: list[ParsedRequirement] = field(default_factory=list)
     manifest_hashes: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    locked_packages: list[LockedPackage] = field(default_factory=list)
+    unsupported_manifests: list[str] = field(default_factory=list)
 
 
 def _sha256_file(path: Path) -> str:
-    return f"sha256:{hashlib.sha256(path.read_bytes()).hexdigest()}"
+    digest = hashlib.sha256()
+    with path.open("rb") as manifest:
+        for chunk in iter(lambda: manifest.read(64 * 1024), b""):
+            digest.update(chunk)
+    return f"sha256:{digest.hexdigest()}"
+
+
+def _oversized_manifest_warning(rel_path: str) -> str:
+    limit_mib = MAX_MANIFEST_BYTES // (1024 * 1024)
+    return f"{rel_path}: manifest exceeds the {limit_mib} MiB parser limit"
 
 
 def _strip_inline_comment(line: str) -> str:
@@ -73,6 +108,14 @@ def _parse_poetry_spec(name: str, spec: object, source_file: str, *, is_optional
             source_file=source_file,
             raw_line=f"{name} = {spec!r}",
             is_optional=opt,
+            url=next(
+                (
+                    str(spec[key])
+                    for key in ("url", "git", "path", "file")
+                    if spec.get(key)
+                ),
+                None,
+            ),
         )
     return None
 
@@ -84,26 +127,30 @@ def _poetry_caret_to_pep440(spec: str) -> str:
         return ""
     if s.startswith("^"):
         raw = s[1:].strip()
-        parts = [int(p) for p in raw.split(".") if p.isdigit()]
-        if not parts:
-            return ""
-        if parts[0] > 0:
-            upper = f"{parts[0] + 1}.0.0"
-        elif len(parts) >= 2 and parts[1] > 0:
-            upper = f"0.{parts[1] + 1}.0"
-        elif len(parts) >= 3:
-            upper = f"0.0.{parts[2] + 1}"
+        try:
+            version = Version(raw)
+        except InvalidVersion:
+            return s
+        release = list(version.release)
+        if release[0] != 0 or len(release) == 1:
+            release = [release[0] + 1, 0, 0]
+        elif release[1] != 0 or len(release) == 2:
+            release = [0, release[1] + 1, 0]
         else:
-            upper = "1.0.0"
-        return f">={raw},<{upper}"
+            release = [0, 0, release[2] + 1]
+        return f">={raw},<{'.'.join(str(part) for part in release)}"
     if s.startswith("~"):
         raw = s[1:].strip()
-        parts = [int(p) for p in raw.split(".") if p.isdigit()]
-        if len(parts) >= 2:
-            upper = f"{parts[0]}.{parts[1] + 1}.0"
-            return f">={raw},<{upper}"
-        if len(parts) == 1:
-            return f">={raw},<{parts[0] + 1}.0.0"
+        try:
+            version = Version(raw)
+        except InvalidVersion:
+            return s
+        release = list(version.release)
+        if len(release) >= 2:
+            upper = f"{release[0]}.{release[1] + 1}.0"
+        else:
+            upper = f"{release[0] + 1}.0.0"
+        return f">={raw},<{upper}"
     if re.match(r"^\d", s):
         return f"=={s}"
     return s
@@ -112,7 +159,9 @@ def _poetry_caret_to_pep440(spec: str) -> str:
 def parse_requirements_txt(
     file_path: Path,
     repo_root: Path,
-    visited: set[Path] | None = None,
+    visited: set[tuple[Path, bool]] | None = None,
+    *,
+    is_constraint: bool = False,
 ) -> tuple[list[ParsedRequirement], dict[str, str], list[str]]:
     """Parse a requirements.txt file recursively while guarding against path traversal."""
     visited = visited if visited is not None else set()
@@ -123,9 +172,14 @@ def parse_requirements_txt(
     except ValueError:
         return [], {}, [f"Blocked requirements include outside repo root: {file_path}"]
 
-    if resolved in visited or not resolved.is_file():
+    visit_key = (resolved, is_constraint)
+    if visit_key in visited:
         return [], {}, []
-    visited.add(resolved)
+    if not resolved.is_file():
+        return [], {}, [f"{rel_path}: included requirements file not found"]
+    visited.add(visit_key)
+    if resolved.stat().st_size > MAX_MANIFEST_BYTES:
+        return [], {}, [_oversized_manifest_warning(rel_path)]
 
     hashes: dict[str, str] = {rel_path: _sha256_file(resolved)}
     reqs: list[ParsedRequirement] = []
@@ -150,14 +204,22 @@ def parse_requirements_txt(
         if not clean or clean.startswith("#"):
             continue
         inc_match = _REQ_INCLUDE_RE.match(clean)
-        if inc_match:
-            target = (resolved.parent / inc_match.group(1).strip()).resolve()
-            sub_reqs, sub_hashes, sub_warn = parse_requirements_txt(target, root_resolved, visited)
+        constraint_match = _CONSTRAINTS_RE.match(clean)
+        if inc_match or constraint_match:
+            include_match = inc_match or constraint_match
+            assert include_match is not None
+            target = (resolved.parent / include_match.group(1).strip()).resolve()
+            sub_reqs, sub_hashes, sub_warn = parse_requirements_txt(
+                target,
+                root_resolved,
+                visited,
+                is_constraint=is_constraint or constraint_match is not None,
+            )
             reqs.extend(sub_reqs)
             hashes.update(sub_hashes)
             warnings.extend(sub_warn)
             continue
-        if _CONSTRAINTS_RE.match(clean) or clean.startswith(("-", "--")):
+        if clean.startswith(("-", "--")):
             warnings.append(f"{rel_path}: skipped pip option '{clean}'")
             continue
         try:
@@ -173,6 +235,8 @@ def parse_requirements_txt(
                 marker=str(parsed.marker) if parsed.marker else None,
                 source_file=rel_path,
                 raw_line=clean,
+                is_constraint=is_constraint,
+                url=parsed.url,
             )
         )
 
@@ -183,6 +247,8 @@ def parse_pyproject_toml(file_path: Path, repo_root: Path) -> tuple[list[ParsedR
     """Parse PEP 621 and Poetry dependencies from pyproject.toml."""
     resolved = file_path.resolve()
     rel_path = resolved.relative_to(repo_root.resolve()).as_posix()
+    if resolved.stat().st_size > MAX_MANIFEST_BYTES:
+        return [], {}, [_oversized_manifest_warning(rel_path)]
     hashes = {rel_path: _sha256_file(resolved)}
     reqs: list[ParsedRequirement] = []
     warnings: list[str] = []
@@ -190,6 +256,10 @@ def parse_pyproject_toml(file_path: Path, repo_root: Path) -> tuple[list[ParsedR
     data = tomllib.loads(resolved.read_text(encoding="utf-8", errors="replace"))
 
     project = data.get("project", {})
+    if "dependencies" in project.get("dynamic", []):
+        warnings.append(f"{rel_path}: dynamic PEP 621 dependencies are unsupported")
+    if data.get("dependency-groups") or project.get("dependency-groups"):
+        warnings.append(f"{rel_path}: PEP 735 dependency groups are not resolved")
     for raw_dep in project.get("dependencies", []):
         try:
             parsed = Requirement(str(raw_dep))
@@ -201,6 +271,7 @@ def parse_pyproject_toml(file_path: Path, repo_root: Path) -> tuple[list[ParsedR
                     marker=str(parsed.marker) if parsed.marker else None,
                     source_file=rel_path,
                     raw_line=str(raw_dep),
+                    url=parsed.url,
                 )
             )
         except InvalidRequirement as exc:
@@ -219,6 +290,7 @@ def parse_pyproject_toml(file_path: Path, repo_root: Path) -> tuple[list[ParsedR
                         source_file=rel_path,
                         raw_line=f"[{group_name}] {raw_dep}",
                         is_optional=True,
+                        url=parsed.url,
                     )
                 )
             except InvalidRequirement as exc:
@@ -229,20 +301,240 @@ def parse_pyproject_toml(file_path: Path, repo_root: Path) -> tuple[list[ParsedR
         item = _parse_poetry_spec(name, spec, rel_path)
         if item is not None:
             reqs.append(item)
+        elif canonicalize_name(name) != "python":
+            warnings.append(f"{rel_path}: unsupported Poetry dependency declaration for {name!r}")
 
     for group_data in poetry.get("group", {}).values():
         for name, spec in group_data.get("dependencies", {}).items():
             item = _parse_poetry_spec(name, spec, rel_path, is_optional=True)
             if item is not None:
                 reqs.append(item)
+            elif canonicalize_name(name) != "python":
+                warnings.append(
+                    f"{rel_path}: unsupported Poetry dependency declaration for {name!r}"
+                )
 
     return reqs, hashes, warnings
+
+
+def _locked_dependency(
+    name: str,
+    raw: object,
+    source_file: str,
+) -> tuple[LockedDependency | None, str | None]:
+    if name.lower() == "python":
+        return None, None
+
+    marker: str | None = None
+    extras: tuple[str, ...] = ()
+    optional = False
+    url: str | None = None
+    if isinstance(raw, dict):
+        version = str(raw.get("version", "")).strip()
+        marker_value = raw.get("markers") or raw.get("marker")
+        marker = str(marker_value) if marker_value else None
+        extras = tuple(sorted(str(extra) for extra in raw.get("extras", [])))
+        optional = bool(raw.get("optional", False))
+        url_value = next(
+            (raw[key] for key in ("url", "git", "path", "file") if raw.get(key)),
+            None,
+        )
+        url = str(url_value) if url_value else None
+        if not version and not url:
+            return None, f"{source_file}: lock constraint for {name!r} has no version"
+    else:
+        version = str(raw).strip()
+
+    specifier = _poetry_caret_to_pep440(version)
+    try:
+        Requirement(f"{canonicalize_name(name)}{specifier}")
+    except InvalidRequirement as exc:
+        return None, f"{source_file}: unsupported lock constraint for {name!r}: {exc}"
+    return (
+        LockedDependency(
+            name=canonicalize_name(name),
+            specifier=specifier,
+            marker=marker,
+            extras=extras,
+            optional=optional,
+            url=url,
+        ),
+        None,
+    )
+
+
+def parse_poetry_lock(
+    file_path: Path,
+    repo_root: Path,
+) -> tuple[list[LockedPackage], dict[str, str], list[str]]:
+    resolved = file_path.resolve()
+    rel_path = resolved.relative_to(repo_root.resolve()).as_posix()
+    if resolved.stat().st_size > MAX_MANIFEST_BYTES:
+        return [], {}, [_oversized_manifest_warning(rel_path)]
+    data = tomllib.loads(resolved.read_text(encoding="utf-8", errors="replace"))
+    hashes = {rel_path: _sha256_file(resolved)}
+    packages: list[LockedPackage] = []
+    warnings: list[str] = []
+
+    for package in data.get("package", []):
+        name = canonicalize_name(str(package.get("name", "")))
+        version = str(package.get("version", ""))
+        if not name or not version:
+            warnings.append(f"{rel_path}: skipped lock entry with missing name or version")
+            continue
+        try:
+            Version(version)
+        except InvalidVersion:
+            warnings.append(f"{rel_path}: skipped lock entry with invalid version for {name}")
+            continue
+
+        dependencies: list[LockedDependency] = []
+        for dep_name, raw_dep in package.get("dependencies", {}).items():
+            dependency, warning = _locked_dependency(dep_name, raw_dep, rel_path)
+            if dependency is not None:
+                dependencies.append(dependency)
+            if warning:
+                warnings.append(warning)
+
+        extras_by_dependency: dict[str, set[str]] = {}
+        raw_extras = package.get("extras", {})
+        if not isinstance(raw_extras, dict):
+            warnings.append(f"{rel_path}: skipped unsupported Poetry extras for {name}")
+        else:
+            for extra_name, raw_extra_dependencies in raw_extras.items():
+                if not isinstance(raw_extra_dependencies, list):
+                    warnings.append(
+                        f"{rel_path}: invalid Poetry extra {extra_name!r} for {name}"
+                    )
+                    continue
+                for raw_extra_dependency in raw_extra_dependencies:
+                    if not isinstance(raw_extra_dependency, str):
+                        warnings.append(
+                            f"{rel_path}: invalid dependency in Poetry extra {extra_name!r}"
+                        )
+                        continue
+                    requirement_text = re.sub(
+                        r"\s+\(([^()]*)\)\s*$",
+                        r"\1",
+                        raw_extra_dependency,
+                    )
+                    try:
+                        extra_requirement = Requirement(requirement_text)
+                    except InvalidRequirement as exc:
+                        warnings.append(
+                            f"{rel_path}: invalid dependency {raw_extra_dependency!r} "
+                            f"in Poetry extra {extra_name!r} ({exc})"
+                        )
+                        continue
+                    extras_by_dependency.setdefault(
+                        canonicalize_name(extra_requirement.name),
+                        set(),
+                    ).add(str(extra_name))
+
+        locked_dependency_names = {dependency.name for dependency in dependencies}
+        for extra_dependency_name in sorted(extras_by_dependency.keys() - locked_dependency_names):
+            warnings.append(
+                f"{rel_path}: Poetry extra dependency {extra_dependency_name!r} "
+                f"for {name} is missing from the lock dependency table"
+            )
+        dependencies = [
+            replace(
+                dependency,
+                optional_extras=tuple(
+                    sorted(extras_by_dependency.get(dependency.name, set()))
+                ),
+            )
+            if dependency.optional
+            else dependency
+            for dependency in dependencies
+        ]
+        packages.append(
+            LockedPackage(
+                name=name,
+                version=version,
+                dependencies=tuple(dependencies),
+                requires_python=str(package.get("python-versions", "")),
+                source="poetry.lock",
+            )
+        )
+    return packages, hashes, warnings
+
+
+def parse_uv_lock(
+    file_path: Path,
+    repo_root: Path,
+) -> tuple[list[LockedPackage], dict[str, str], list[str]]:
+    resolved = file_path.resolve()
+    rel_path = resolved.relative_to(repo_root.resolve()).as_posix()
+    if resolved.stat().st_size > MAX_MANIFEST_BYTES:
+        return [], {}, [_oversized_manifest_warning(rel_path)]
+    data = tomllib.loads(resolved.read_text(encoding="utf-8", errors="replace"))
+    hashes = {rel_path: _sha256_file(resolved)}
+    packages: list[LockedPackage] = []
+    warnings: list[str] = []
+
+    for package in data.get("package", []):
+        name = canonicalize_name(str(package.get("name", "")))
+        version = str(package.get("version", ""))
+        if not name or not version:
+            warnings.append(f"{rel_path}: skipped lock entry with missing name or version")
+            continue
+        try:
+            Version(version)
+        except InvalidVersion:
+            warnings.append(f"{rel_path}: skipped lock entry with invalid version for {name}")
+            continue
+
+        dependencies: list[LockedDependency] = []
+        metadata = package.get("metadata", {})
+        raw_requires = metadata.get("requires-dist", [])
+        if raw_requires:
+            for raw in raw_requires:
+                try:
+                    requirement = Requirement(str(raw))
+                except InvalidRequirement as exc:
+                    warnings.append(f"{rel_path}: invalid locked dependency {raw!r} ({exc})")
+                    continue
+                dependencies.append(
+                    LockedDependency(
+                        name=canonicalize_name(requirement.name),
+                        specifier=str(requirement.specifier),
+                        marker=str(requirement.marker) if requirement.marker else None,
+                        extras=tuple(sorted(requirement.extras)),
+                        url=requirement.url,
+                    )
+                )
+        else:
+            for raw in package.get("dependencies", []):
+                if not isinstance(raw, dict) or not raw.get("name"):
+                    warnings.append(f"{rel_path}: skipped unsupported uv dependency entry")
+                    continue
+                dependency, warning = _locked_dependency(
+                    str(raw["name"]),
+                    {"version": str(raw.get("specifier", "")), "marker": raw.get("marker")},
+                    rel_path,
+                )
+                if dependency is not None:
+                    dependencies.append(dependency)
+                if warning:
+                    warnings.append(warning)
+
+        packages.append(
+            LockedPackage(
+                name=name,
+                version=version,
+                dependencies=tuple(dependencies),
+                requires_python=str(metadata.get("requires-python", "")),
+                source="uv.lock",
+            )
+        )
+    return packages, hashes, warnings
 
 
 def parse_repository_manifests(repo_root: Path) -> ManifestParseResult:
     """Discover and parse Python dependency manifests in a repository directory."""
     result = ManifestParseResult()
-    seen_req_files: set[Path] = set()
+    seen_req_files: set[tuple[Path, bool]] = set()
 
     candidates = sorted(repo_root.glob("requirements*.txt"))
     req_dir = repo_root / "requirements"
@@ -263,5 +555,38 @@ def parse_repository_manifests(repo_root: Path) -> ManifestParseResult:
         result.requirements.extend(reqs)
         result.manifest_hashes.update(hashes)
         result.warnings.extend(warns)
+
+    poetry_lock = repo_root / "poetry.lock"
+    if poetry_lock.is_file():
+        packages, hashes, warns = parse_poetry_lock(poetry_lock, repo_root)
+        result.locked_packages.extend(packages)
+        result.manifest_hashes.update(hashes)
+        result.warnings.extend(warns)
+
+    uv_lock = repo_root / "uv.lock"
+    if uv_lock.is_file():
+        packages, hashes, warns = parse_uv_lock(uv_lock, repo_root)
+        result.locked_packages.extend(packages)
+        result.manifest_hashes.update(hashes)
+        result.warnings.extend(warns)
+    if poetry_lock.is_file() and uv_lock.is_file():
+        result.unsupported_manifests.append(
+            "Both poetry.lock and uv.lock are present; select one authoritative lockfile"
+        )
+
+    unsupported_names = {
+        "pipfile",
+        "pipfile.lock",
+        "setup.py",
+        "setup.cfg",
+        "environment.yml",
+        "environment.yaml",
+    }
+    for name in sorted(unsupported_names):
+        path = repo_root / name
+        if path.is_file():
+            result.unsupported_manifests.append(name)
+    if not result.manifest_hashes and not result.unsupported_manifests:
+        result.unsupported_manifests.append("No supported Python dependency manifest found")
 
     return result

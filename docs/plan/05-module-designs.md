@@ -6,18 +6,18 @@ Each section maps 1-to-1 to README §4.1–4.12 and explicitly marks **MVP** vs 
 
 ## 4.1 Temporal Dependency Graph (`MVP`)
 - **Purpose:** Store dependency snapshots across commits/releases, compare graph states over time, and trace direct/transitive paths.
-- **Inputs:** Repo commit/archive, parsed `requirements*.txt` / `pyproject.toml`, resolved lockset (`pip-compile` / `pipdeptree` JSON).
+- **Inputs:** Repo commit/archive, parsed `requirements*.txt` / `pyproject.toml`, supported `poetry.lock` / `uv.lock`, or bounded PyPI JSON release metadata.
 - **Outputs:** `Snapshot`, `PackageNode[]`, `DependencyEdge[]`, `SnapshotDiffResponse`.
 - **Algorithm:**
   1. Extract manifest files at `commit_sha` and compute SHA256 `manifest_hashes`.
   2. Parse PEP 508 requirements via `packaging.requirements.Requirement` (for `pyproject.toml` via stdlib `tomllib`).
-  3. Resolve full transitive closure in an isolated resolver step (`pip-compile --dry-run` / `pip install --dry-run --report -`) to obtain exact `PackageNode` versions and parent->child edges without executing arbitrary setup hooks where wheels exist.
+  3. Resolve the transitive closure from supported `poetry.lock` / `uv.lock` entries when present, or from bounded PyPI JSON release metadata with a backtracking constraint solver. The resolver filters PEP 508 markers for the configured Python/platform target and never invokes pip or downloads/builds package artifacts on the API host. Duplicate graph edges merge requested extras and active marker conditions.
   4. Build `networkx.DiGraph` where `ROOT` connects to direct packages (`depth=1`), and BFS computes shortest `depth` for transitive packages.
   5. For `diff(snap_a, snap_b)`: compare node sets by normalized PEP 503 name (`added`, `removed`, `upgraded`, `downgraded` via `packaging.version.Version`), edge diffs, and delta in `VulnerabilityRecord` counts.
-- **Libraries:** `tomllib`, `packaging`, `pip-tools`, `networkx`.
+- **Libraries:** `tomllib`, `packaging`, `httpx`, `networkx`.
 - **Data Written:** `snapshots`, `package_nodes`, `dependency_edges`.
-- **Failure Modes:** Unresolvable legacy `setup.py` without `pyproject.toml`, private PyPI index unreachable, environment markers mismatching Python 3.12. Surfaced as `snapshot.status='failed'` with structured stderr.
-- **Scope:** *In:* Python `requirements.txt`, `pyproject.toml`, commit-level snapshots & diffs. *Out:* Conda, Poetry lock binary wheel builds from C/Fortran sources, multi-language graphs.
+- **Failure Modes:** Direct URL/VCS dependencies, private indexes, unsupported or oversized manifests (over 10 MiB), invalid metadata, unavailable PyPI, incompatible constraints, missing lock entries, unmapped requested Poetry extras, or lockfiles without parsed dependency roots remain explicitly incomplete. The target implementation is CPython; markers requiring unconfigured platform machine/release/version values are not evaluated using the host environment. No successful resolution is reported when inputs were skipped or a dependency is missing.
+- **Scope:** *In:* Python `requirements*.txt`, PEP 621 / Poetry `pyproject.toml`, `poetry.lock`, `uv.lock`, and commit-level snapshots & diffs. *Out:* Conda, private indexes, arbitrary VCS sources, setup.py-only dependency discovery, and multi-language graphs. Without network access or a supported lockfile, only direct manifest constraints are listed as `manifest_only`.
 
 ---
 

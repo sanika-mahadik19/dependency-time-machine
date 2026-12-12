@@ -32,6 +32,7 @@ class Settings(BaseSettings):
     repo_storage_root: Path = Path("./data/repos")
     sandbox_worktree_root: Path = Path("./data/worktrees")
     local_repository_roots: list[Path] = Field(default_factory=list)
+    resolution_target_platform: Literal["linux", "windows", "macos"] = "linux"
     sandbox_image: str = "dtm-python-sandbox:0.1.0"
     sandbox_timeout_seconds: int = 300
     sandbox_memory_limit: str = "1536m"

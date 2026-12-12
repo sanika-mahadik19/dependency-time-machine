@@ -36,12 +36,22 @@ export const dtmApi = {
     source_uri: string;
     test_command?: string;
   }) =>
-    apiFetch<{ repository: RepositorySummary; job_id: string; poll_url: string }>(
-      "/repositories",
-      { method: "POST", body: JSON.stringify(payload) }
-    ),
+    apiFetch<{
+      repository: RepositorySummary;
+      job_id: string;
+      status: JobStatusResponse["status"];
+      poll_url: string;
+    }>("/repositories", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   uploadRepositoryZip: (formData: FormData) =>
-    apiFetch<{ repository: RepositorySummary; job_id: string }>("/repositories/upload", {
+    apiFetch<{
+      repository: RepositorySummary;
+      job_id: string;
+      status: JobStatusResponse["status"];
+      poll_url: string;
+    }>("/repositories/upload", {
       method: "POST",
       body: formData,
     }),

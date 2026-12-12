@@ -78,6 +78,7 @@ def register_repository(
     return RepositoryIngestAccepted(
         repository=RepositorySummary.model_validate(repo),
         job_id=job.id,
+        status=job.status,
         poll_url=f"/api/v1/jobs/{job.id}",
     )
 
@@ -90,7 +91,11 @@ def register_repository(
 async def upload_repository_zip(
     name: str = Form(..., min_length=1, max_length=255),
     test_command: str = Form("pytest", min_length=1, max_length=512),
-    python_version: str = Form("3.12", max_length=16),
+    python_version: str = Form(
+        "3.12",
+        max_length=16,
+        pattern=r"^\d+\.\d+(?:\.\d+)?$",
+    ),
     archive: UploadFile = File(...),
     db: Session = Depends(get_db),
 ) -> RepositoryIngestAccepted:
@@ -135,6 +140,7 @@ async def upload_repository_zip(
     return RepositoryIngestAccepted(
         repository=RepositorySummary.model_validate(repo),
         job_id=job.id,
+        status=job.status,
         poll_url=f"/api/v1/jobs/{job.id}",
     )
 

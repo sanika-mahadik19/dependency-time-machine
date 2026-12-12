@@ -23,7 +23,7 @@ export interface SnapshotSummary {
   manifest_hashes: Record<string, string>;
   analyzer_version: string;
   status: string;
-  stats: Record<string, number>;
+  stats: Record<string, unknown>;
   created_at: string;
 }
 
@@ -53,6 +53,8 @@ export interface DependencyEdgeDTO {
   child_name: string;
   constraint_expr: string;
   edge_type: string;
+  extras: string[];
+  environment_marker: string | null;
 }
 
 export interface GraphResponse {
@@ -60,7 +62,7 @@ export interface GraphResponse {
   commit_sha: string;
   nodes: PackageNodeDTO[];
   edges: DependencyEdgeDTO[];
-  stats: Record<string, number>;
+  stats: Record<string, unknown>;
 }
 
 export interface RiskReasonDTO {

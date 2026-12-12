@@ -4,7 +4,7 @@
 
 - **Base Path:** `/api/v1`
 - **Content-Type:** `application/json` (except `POST /repositories/upload` which accepts `multipart/form-data`).
-- **Async Job Pattern:** Long-running operations (ingestion, simulation, failure investigation, PR publishing) return `202 Accepted` with `JobAcceptedResponse { job_id, status: "queued", poll_url: "/api/v1/jobs/{job_id}" }`.
+- **Async Job Pattern:** Long-running operations (ingestion, simulation, failure investigation, PR publishing) return `202 Accepted` with `job_id`, the persisted job `status`, and a poll URL. If enqueueing fails, the response and polled job report `failed` rather than a false queued state.
 - **Standard Error Envelope:**
   ```json
   {
@@ -31,18 +31,18 @@
 ### 2.2 Repositories & Ingestion
 | Method | Path | Request Model | Response Model | Codes |
 |---|---|---|---|---|
-| `POST` | `/repositories` | `RepositoryCreateRequest` (`name`, `source_type`: `'local_path' \| 'git_url'`, `source_uri`, `commits`: `list[str]`, `test_command`) | `202 RepositoryIngestAccepted` (`repository`, `job_id`) | `202, 400, 422` |
-| `POST` | `/repositories/upload` | `multipart/form-data` (`name`, `archive` `.zip`, `test_command`) | `202 RepositoryIngestAccepted` | `202, 400, 413` |
+| `POST` | `/repositories` | `RepositoryCreateRequest` (`name`, `source_type`: `'local_path' \| 'git_url'`, `source_uri`, `commits`: `list[str]`, `test_command`, `python_version`) | `202 RepositoryIngestAccepted` (`repository`, `job_id`, persisted `status`, `poll_url`) | `202, 400, 422` |
+| `POST` | `/repositories/upload` | `multipart/form-data` (`name`, `archive` `.zip`, `test_command`, `python_version`) | `202 RepositoryIngestAccepted` (`repository`, `job_id`, persisted `status`, `poll_url`) | `202, 400, 413` |
 | `GET` | `/repositories` | Query: `limit`, `offset` | `200 PaginatedResponse[RepositorySummary]` | `200` |
-| `GET` | `/repositories/{repo_id}` | — | `200 RepositoryDetail` (includes latest snapshot & vuln counts) | `200, 404` |
-| `POST` | `/repositories/{repo_id}/snapshots` | `SnapshotCreateRequest` (`commit_shas`: `list[str]`) | `202 JobAcceptedResponse` | `202, 404, 409` |
+| `GET` | `/repositories/{repo_id}` | — | `200 RepositoryDetail` (repository fields and snapshots ordered newest-first) | `200, 404` |
+| `POST` | `/repositories/{repo_id}/snapshots` | `SnapshotCreateRequest` (`commit_shas`: `list[str]`) | `202 JobAcceptedResponse` (`job_id`, persisted `status`, `poll_url`) | `202, 404, 409` |
 
 ### 2.3 Snapshots, Temporal Graph & Comparison
 | Method | Path | Request / Query | Response Model | Codes |
 |---|---|---|---|---|
 | `GET` | `/repositories/{repo_id}/snapshots` | Query: `limit`, `offset` | `200 PaginatedResponse[SnapshotSummary]` | `200, 404` |
 | `GET` | `/snapshots/{snapshot_id}/graph` | Query: `depth` (int), `package` (filter), `include_vulns` (bool) | `200 GraphResponse` (`nodes: list[PackageNodeDTO]`, `edges: list[DependencyEdgeDTO]`, `stats`) | `200, 404` |
-| `GET` | `/snapshots/diff` | Query: `base_snapshot_id`, `target_snapshot_id` | `200 SnapshotDiffResponse` (`added`, `removed`, `upgraded`, `downgraded`, `edge_changes`, `new_vulns`, `resolved_vulns`) | `200, 400, 404` |
+| `GET` | `/snapshots/diff` | Query: `base_snapshot_id`, `target_snapshot_id` | `200 SnapshotDiffResponse` (`added`, `removed`, `upgraded`, `downgraded`, `unchanged_count`, `edge_changes`) | `200, 400, 404` |
 | `GET` | `/snapshots/{snapshot_id}/packages/{package_name}/versions` | — | `200 PackageVersionComparison` (`current_version`, `available_versions`, `latest_version`, `api_changes`, `osv_advisories`, `blast_radius`) | `200, 404` |
 | `GET` | `/snapshots/{snapshot_id}/usages` | Query: `package_name` | `200 list[ApiUsageDTO]` | `200, 404` |
 
@@ -68,6 +68,8 @@
 | `POST` | `/webhooks/github` | Raw GitHub payload + `X-Hub-Signature-256` | `202 {status: "accepted"}` (verifies HMAC before enqueueing analysis; never auto-posts without configured policy/approval) | `202, 401, 400` |
 
 ---
+
+The graph response `stats` includes `resolution_success`, `unresolved_count`, `conflict_count`, `unresolved_packages`, `resolution_conflicts`, `resolution_failures`, `unsupported_manifests`, and `resolution_environment` in addition to graph counts. A completed ingestion job may still contain an incomplete dependency resolution; clients must use `resolution_success` rather than infer completeness from the job status.
 
 ## 3. Core Pydantic v2 Schema Definitions
 

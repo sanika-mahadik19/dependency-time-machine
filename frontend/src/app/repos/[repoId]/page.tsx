@@ -14,16 +14,34 @@ export default function RepoOverviewPage() {
   const [pkgName, setPkgName] = useState("");
   const [targetSpec, setTargetSpec] = useState("");
   const [scenarioName, setScenarioName] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    void (async () => {
-      const [r, sc] = await Promise.all([
-        dtmApi.getRepository(repoId),
-        dtmApi.listScenarios(repoId),
-      ]);
-      setRepo(r);
-      setScenarios(sc);
-    })();
+    let active = true;
+    setLoading(true);
+    setError(null);
+    void Promise.all([
+      dtmApi.getRepository(repoId),
+      dtmApi.listScenarios(repoId),
+    ])
+      .then(([repository, repositoryScenarios]) => {
+        if (active) {
+          setRepo(repository);
+          setScenarios(repositoryScenarios);
+        }
+      })
+      .catch((cause: unknown) => {
+        if (active) {
+          setError(cause instanceof Error ? cause.message : "Failed to load repository.");
+        }
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [repoId]);
 
   const latestSnap = repo?.snapshots?.[0];
@@ -39,8 +57,15 @@ export default function RepoOverviewPage() {
     router.push(`/repos/${repoId}/scenarios/${created.id}`);
   };
 
-  if (!repo) {
+  if (loading) {
     return <div className="text-sm text-slate-400">Loading repository...</div>;
+  }
+  if (error || !repo) {
+    return (
+      <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-300">
+        {error || "Repository was not found."}
+      </div>
+    );
   }
 
   return (
@@ -114,6 +139,7 @@ export default function RepoOverviewPage() {
                 <th className="px-4 py-3">Packages</th>
                 <th className="px-4 py-3">API Usages</th>
                 <th className="px-4 py-3">OSV Advisories</th>
+                <th className="px-4 py-3">Resolution</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800 bg-slate-950/60">
@@ -122,11 +148,33 @@ export default function RepoOverviewPage() {
                   <td className="px-4 py-3 font-mono text-xs text-sky-300">
                     {s.commit_sha.slice(0, 10)}
                   </td>
-                  <td className="px-4 py-3">{s.stats.node_count ?? 0}</td>
-                  <td className="px-4 py-3">{s.stats.api_usage_count ?? 0}</td>
-                  <td className="px-4 py-3">{s.stats.vulnerability_count ?? 0}</td>
+                  <td className="px-4 py-3">
+                    {typeof s.stats.node_count === "number" ? s.stats.node_count : 0}
+                  </td>
+                  <td className="px-4 py-3">
+                    {typeof s.stats.api_usage_count === "number" ? s.stats.api_usage_count : 0}
+                  </td>
+                  <td className="px-4 py-3">
+                    {typeof s.stats.vulnerability_count === "number"
+                      ? s.stats.vulnerability_count
+                      : 0}
+                  </td>
+                  <td className="px-4 py-3">
+                    {s.stats.resolution_success === true
+                      ? "Complete"
+                      : s.stats.resolution_success === false
+                        ? `Incomplete (${typeof s.stats.unresolved_count === "number" ? s.stats.unresolved_count : 0} unresolved)`
+                        : "Not reported"}
+                  </td>
                 </tr>
               ))}
+              {repo.snapshots.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-4 py-6 text-center text-slate-400">
+                    No snapshots are available yet. Check the ingestion job status on the dashboard.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
@@ -157,6 +205,11 @@ export default function RepoOverviewPage() {
               </div>
             </Link>
           ))}
+          {scenarios.length === 0 && (
+            <p className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 text-sm text-slate-400">
+              No upgrade scenarios have been created for this repository.
+            </p>
+          )}
         </div>
       </section>
     </div>

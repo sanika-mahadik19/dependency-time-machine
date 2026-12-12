@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import stat
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -41,6 +42,70 @@ def test_zip_extraction_accepts_entries_inside_destination(tmp_path: Path) -> No
     assert (dest_dir / "app" / "client.py").read_text(encoding="utf-8") == "source"
 
 
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "..\\repo-escape\\payload.txt",
+        "C:\\outside\\payload.txt",
+        "//server/share/payload.txt",
+        "CON.txt",
+        "folder./payload.txt",
+    ],
+)
+def test_zip_extraction_rejects_windows_unsafe_names(tmp_path: Path, filename: str) -> None:
+    dest_dir = tmp_path / "repo"
+    dest_dir.mkdir()
+    archive_path = tmp_path / "unsafe.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr(filename, "outside")
+
+    with pytest.raises(HTTPException):
+        _safe_extract_zip(archive_path, dest_dir)
+
+
+@pytest.mark.parametrize("file_type", [stat.S_IFLNK, stat.S_IFCHR])
+def test_zip_extraction_rejects_special_file_entries(
+    tmp_path: Path,
+    file_type: int,
+) -> None:
+    dest_dir = tmp_path / "repo"
+    dest_dir.mkdir()
+    archive_path = tmp_path / "special.zip"
+    info = zipfile.ZipInfo("special-entry")
+    info.create_system = 3
+    info.external_attr = (file_type | 0o777) << 16
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr(info, "target")
+
+    with pytest.raises(HTTPException):
+        _safe_extract_zip(archive_path, dest_dir)
+
+
+def test_zip_wrapper_flattening_preserves_single_logical_directory(tmp_path: Path) -> None:
+    dest_dir = tmp_path / "repo"
+    dest_dir.mkdir()
+    archive_path = tmp_path / "wrapped.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("project/requirements.txt", "requests==2.31.0")
+
+    _safe_extract_zip(archive_path, dest_dir)
+
+    assert (dest_dir / "requirements.txt").is_file()
+    assert not (dest_dir / "project").exists()
+
+
+def test_zip_extraction_does_not_flatten_a_single_source_directory(tmp_path: Path) -> None:
+    dest_dir = tmp_path / "repo"
+    dest_dir.mkdir()
+    archive_path = tmp_path / "source-only.zip"
+    with zipfile.ZipFile(archive_path, "w") as archive:
+        archive.writestr("app/client.py", "source")
+
+    _safe_extract_zip(archive_path, dest_dir)
+
+    assert (dest_dir / "app" / "client.py").is_file()
+
+
 def test_local_source_must_be_within_configured_root(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -68,6 +133,13 @@ def test_local_source_must_be_within_configured_root(
         "https://github.com:8443/org/repo",
         "https://github.com/org/repo?redirect=https://example.com",
         "https://github.com/org/repo%2Fother",
+        "https://github.com/-org/repo",
+        "https://github.com/org-/repo",
+        "https://github.com/or--g/repo",
+        "https://github.com/org/.repo",
+        "https://github.com/org/repo..name",
+        "https://github.com/org/repo/",
+        "https://github.com/org/repo/extra",
     ],
 )
 def test_git_source_rejects_untrusted_url_shapes(source_uri: str) -> None:
@@ -82,6 +154,7 @@ def test_git_source_rejects_untrusted_url_shapes(source_uri: str) -> None:
     [
         "https://github.com/org/repo",
         "https://github.com/org/repo.git",
+        "https://github.com/org-name/repo_name",
     ],
 )
 def test_git_source_accepts_github_https_repository_urls(source_uri: str) -> None:

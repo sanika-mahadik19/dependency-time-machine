@@ -1,33 +1,120 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections import OrderedDict
+from copy import deepcopy
+from threading import Lock
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from packaging.version import InvalidVersion, Version
 
 logger = logging.getLogger(__name__)
 
+PYPI_BASE_URL = "https://pypi.org/pypi"
+PYPI_TIMEOUT_SECONDS = 5.0
+PYPI_MAX_ATTEMPTS = 3
+PYPI_CACHE_TTL_SECONDS = 300.0
+PYPI_CACHE_MAX_ENTRIES = 512
+_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+_cache_lock = Lock()
 
-def fetch_pypi_package_info(package_name: str, *, timeout: float = 10.0) -> dict[str, Any]:
-    """Fetch PyPI JSON metadata for a package, returning safe summary on errors."""
-    url = f"https://pypi.org/pypi/{package_name}/json"
+
+class PyPIClientError(RuntimeError):
+    """A bounded, user-safe error from the PyPI JSON API."""
+
+
+def _request_json(url: str, *, timeout: float = PYPI_TIMEOUT_SECONDS) -> dict[str, Any]:
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _cache.get(url)
+        if cached and cached[0] > now:
+            _cache.move_to_end(url)
+            return deepcopy(cached[1])
+        if cached:
+            del _cache[url]
+
+    last_error = "PyPI request failed."
+    for attempt in range(PYPI_MAX_ATTEMPTS):
+        try:
+            response = httpx.get(
+                url,
+                timeout=timeout,
+                follow_redirects=False,
+                headers={"Accept": "application/json"},
+            )
+            if response.status_code == 404:
+                raise PyPIClientError("PyPI package or release was not found.")
+            if response.status_code == 429 or response.status_code >= 500:
+                last_error = f"PyPI returned HTTP {response.status_code}."
+            elif response.status_code != 200:
+                raise PyPIClientError(f"PyPI returned HTTP {response.status_code}.")
+            else:
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    raise PyPIClientError("PyPI returned an invalid JSON response.")
+                with _cache_lock:
+                    _cache[url] = (time.monotonic() + PYPI_CACHE_TTL_SECONDS, deepcopy(payload))
+                    _cache.move_to_end(url)
+                    while len(_cache) > PYPI_CACHE_MAX_ENTRIES:
+                        _cache.popitem(last=False)
+                return payload
+        except PyPIClientError:
+            raise
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            last_error = f"PyPI request failed ({type(exc).__name__})."
+        except ValueError as exc:
+            raise PyPIClientError("PyPI returned invalid JSON.") from exc
+
+        if attempt + 1 < PYPI_MAX_ATTEMPTS:
+            time.sleep(0.1 * (2**attempt))
+
+    raise PyPIClientError(last_error)
+
+
+def clear_pypi_cache() -> None:
+    """Clear the process-local metadata cache, primarily for isolated tests."""
+    with _cache_lock:
+        _cache.clear()
+
+
+def fetch_pypi_project_metadata(
+    package_name: str,
+    *,
+    timeout: float = PYPI_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    package = quote(package_name, safe="")
+    return _request_json(f"{PYPI_BASE_URL}/{package}/json", timeout=timeout)
+
+
+def fetch_pypi_release_metadata(
+    package_name: str,
+    version: str,
+    *,
+    timeout: float = PYPI_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    package = quote(package_name, safe="")
+    release = quote(version, safe="")
+    return _request_json(f"{PYPI_BASE_URL}/{package}/{release}/json", timeout=timeout)
+
+
+def fetch_pypi_package_info(package_name: str, *, timeout: float = PYPI_TIMEOUT_SECONDS) -> dict[str, Any]:
+    """Fetch cached summary metadata without downloading or executing package artifacts."""
+    package = quote(package_name, safe="")
     try:
-        resp = httpx.get(url, timeout=timeout, follow_redirects=True)
-        if resp.status_code != 200:
-            return {"error": f"PyPI returned HTTP {resp.status_code}"}
-        data = resp.json()
+        data = _request_json(f"{PYPI_BASE_URL}/{package}/json", timeout=timeout)
         info = data.get("info", {})
         releases = list(data.get("releases", {}).keys())
-        sorted_versions = _sort_versions_desc(releases)
         return {
             "latest_version": info.get("version"),
             "summary": (info.get("summary") or "")[:300],
             "license": info.get("license") or "",
             "requires_python": info.get("requires_python") or "",
-            "available_versions": sorted_versions[:30],
+            "available_versions": _sort_versions_desc(releases)[:30],
         }
-    except Exception as exc:
+    except PyPIClientError as exc:
         logger.warning("PyPI metadata fetch failed for %s: %s", package_name, exc)
         return {"error": str(exc)}
 
@@ -36,9 +123,9 @@ def _sort_versions_desc(versions: list[str]) -> list[str]:
     parsed: list[tuple[Version, str]] = []
     for raw in versions:
         try:
-            v = Version(raw)
-            if not v.is_prerelease and not v.is_devrelease:
-                parsed.append((v, raw))
+            version = Version(raw)
+            if not version.is_prerelease and not version.is_devrelease:
+                parsed.append((version, raw))
         except InvalidVersion:
             continue
     parsed.sort(key=lambda item: item[0], reverse=True)

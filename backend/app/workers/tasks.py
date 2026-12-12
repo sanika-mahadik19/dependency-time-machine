@@ -41,11 +41,17 @@ def ingest_repository_task(
             targets = commit_shas or [None]
             snapshot_ids: list[str] = []
             for idx, sha in enumerate(targets, start=1):
+                def report_progress(step: str, progress: int) -> None:
+                    job.current_step = step
+                    job.progress_pct = progress
+                    db.commit()
+
                 snap = ingest_snapshot_sync(
                     db,
                     repo,
                     commit_sha=sha,
                     allow_network=allow_network,
+                    progress_callback=report_progress,
                 )
                 snapshot_ids.append(str(snap.id))
                 job.progress_pct = min(95, int(15 + (80 * idx / len(targets))))

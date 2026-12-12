@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from app.analyzers.resolver import ResolutionResult, ResolvedPackage
 from app.api.v1 import repositories as repositories_api
 from app.config import get_settings
 from app.db.base import Base
@@ -47,9 +48,9 @@ def test_client_and_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     resolver = repository_service.resolve_requirements
 
-    def offline_resolver(requirements, *, allow_network=False, timeout_seconds=90):
-        assert allow_network is False, "Integration tests must not run pip resolution."
-        return resolver(requirements, allow_network=False, timeout_seconds=timeout_seconds)
+    def offline_resolver(requirements, **kwargs):
+        kwargs["allow_network"] = False
+        return resolver(requirements, **kwargs)
 
     monkeypatch.setattr(repository_service, "resolve_requirements", offline_resolver)
     monkeypatch.setattr(
@@ -95,6 +96,7 @@ def test_offline_clean_fixture_ingestion(test_client_and_db) -> None:
         files={"archive": ("fixture_clean_patch.zip", buf.getvalue(), "application/zip")},
     )
     assert upload_resp.status_code == 202
+    assert upload_resp.json()["status"] == "queued"
     repo_id = uuid.UUID(upload_resp.json()["repository"]["id"])
     job_id = upload_resp.json()["job_id"]
     assert client.get(f"/api/v1/jobs/{job_id}").json()["status"] == "queued"
@@ -137,6 +139,142 @@ def test_offline_clean_fixture_ingestion(test_client_and_db) -> None:
         )
 
 
+def test_repository_registration_reports_dispatch_failure(
+    test_client_and_db,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _ = test_client_and_db
+
+    def fail_dispatch(job, repo, commits=None):
+        job.status = "failed"
+        job.current_step = "dispatch_failed"
+        job.error_message = "Ingestion task could not be enqueued."
+
+    monkeypatch.setattr(repositories_api, "_dispatch_ingest", fail_dispatch)
+    response = client.post(
+        "/api/v1/repositories",
+        json={
+            "name": "dispatch-failure",
+            "source_type": "git_url",
+            "source_uri": "https://github.com/acme/repo",
+        },
+    )
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "failed"
+    job = client.get(f"/api/v1/jobs/{response.json()['job_id']}").json()
+    assert job["status"] == "failed"
+    assert job["current_step"] == "dispatch_failed"
+
+
+def test_repository_ingestion_rejects_ambiguous_python_version(
+    test_client_and_db,
+) -> None:
+    client, TestingSession = test_client_and_db
+    response = client.post(
+        "/api/v1/repositories",
+        json={
+            "name": "invalid-python-version",
+            "source_type": "git_url",
+            "source_uri": "https://github.com/acme/repo",
+            "python_version": "3.12rc1",
+        },
+    )
+    upload_response = client.post(
+        "/api/v1/repositories/upload",
+        data={"name": "invalid-python-version", "python_version": "3.12rc1"},
+        files={"archive": ("repository.zip", b"", "application/zip")},
+    )
+
+    assert response.status_code == 422
+    assert upload_response.status_code == 422
+    with TestingSession() as db:
+        assert db.scalar(select(Repository)) is None
+
+
+def test_persists_transitive_resolution_and_returns_graph_api(
+    test_client_and_db,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, TestingSession = test_client_and_db
+    monkeypatch.setattr(
+        repository_service,
+        "resolve_requirements",
+        lambda *args, **kwargs: ResolutionResult(
+            success=True,
+            packages={
+                "requests": ResolvedPackage(
+                    name="requests",
+                    version="2.31.0",
+                    is_direct=True,
+                    specifier="==2.31.0",
+                    source="pypi",
+                ),
+                "urllib3": ResolvedPackage(
+                    name="urllib3",
+                    version="2.2.1",
+                    is_direct=False,
+                    specifier=">=1.21.1,<3",
+                    source="pypi",
+                ),
+            },
+            edges=[
+                (None, "requests", "==2.31.0"),
+                ("requests", "urllib3", ">=1.21.1,<3"),
+            ],
+            environment={"python_version": "3.12", "sys_platform": "linux"},
+            edge_metadata={
+                (None, "requests", "==2.31.0"): {"extras": [], "environment_marker": None},
+                ("requests", "urllib3", ">=1.21.1,<3"): {
+                    "extras": ["socks"],
+                    "environment_marker": "python_version >= '3.12'",
+                },
+            },
+        ),
+    )
+    monkeypatch.setattr(repository_service, "fetch_pypi_package_info", lambda *args, **kwargs: {})
+    monkeypatch.setattr(repository_service, "query_osv_batch", lambda *args, **kwargs: {})
+    fixture_dir = FIXTURES_DIR / "fixture_clean_patch"
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as zf:
+        for file in fixture_dir.rglob("*"):
+            if file.is_file() and "__pycache__" not in file.parts:
+                zf.write(file, arcname=file.relative_to(fixture_dir).as_posix())
+    upload_resp = client.post(
+        "/api/v1/repositories/upload",
+        data={"name": "resolved-graph"},
+        files={
+            "archive": (
+                "fixture_clean_patch.zip",
+                archive.getvalue(),
+                "application/zip",
+            )
+        },
+    )
+    assert upload_resp.status_code == 202
+    repo_id = uuid.UUID(upload_resp.json()["repository"]["id"])
+
+    with TestingSession() as db:
+        repo = db.get(Repository, repo_id)
+        assert repo is not None
+        snapshot = ingest_snapshot_sync(db, repo, allow_network=True)
+        snapshot_id = str(snapshot.id)
+        assert snapshot.stats["resolution_success"] is True
+        persisted_edges = db.scalars(
+            select(DependencyEdge).where(DependencyEdge.snapshot_id == snapshot.id)
+        ).all()
+        assert len(persisted_edges) == 2
+        transitive_edge = next(edge for edge in persisted_edges if edge.parent_node_id is not None)
+        assert transitive_edge.constraint_expr == ">=1.21.1,<3"
+        assert transitive_edge.extras == ["socks"]
+        assert transitive_edge.environment_marker == "python_version >= '3.12'"
+
+    graph = client.get(f"/api/v1/snapshots/{snapshot_id}/graph").json()
+    assert {node["name"] for node in graph["nodes"]} == {"requests", "urllib3"}
+    assert graph["stats"]["resolution_success"] is True
+    assert any(edge["parent_name"] == "requests" and edge["child_name"] == "urllib3" for edge in graph["edges"])
+
+
 def test_full_ingest_scenario_simulation_report_and_approval(test_client_and_db) -> None:
     client, TestingSession = test_client_and_db
 
@@ -155,6 +293,7 @@ def test_full_ingest_scenario_simulation_report_and_approval(test_client_and_db)
         files={"archive": ("fixture_pydantic_break.zip", buf.getvalue(), "application/zip")},
     )
     assert upload_resp.status_code == 202
+    assert upload_resp.json()["status"] == "queued"
     repo_id = upload_resp.json()["repository"]["id"]
     job_id = upload_resp.json()["job_id"]
 

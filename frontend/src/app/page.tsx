@@ -13,13 +13,17 @@ export default function HomePage() {
   const [zipFile, setZipFile] = useState<File | null>(null);
   const [activeJob, setActiveJob] = useState<JobStatusResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loadingRepos, setLoadingRepos] = useState(true);
 
   const loadRepos = async () => {
     try {
       const res = await dtmApi.listRepositories();
       setRepos(res.items);
+      setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load repositories");
+    } finally {
+      setLoadingRepos(false);
     }
   };
 
@@ -38,7 +42,8 @@ export default function HomePage() {
         if (updated.status === "completed" || updated.status === "failed") {
           void loadRepos();
         }
-      } catch {
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Failed to poll ingestion job");
         clearInterval(timer);
       }
     }, 2000);
@@ -78,6 +83,9 @@ export default function HomePage() {
         <h1 className="text-2xl font-bold text-white">Python Repositories</h1>
         <p className="mt-1 text-sm text-slate-400">
           Connect a Python project or upload a ZIP archive to build its temporal dependency graph and simulate upgrades.
+        </p>
+        <p className="mt-1 text-xs text-slate-500">
+          Local paths must be added to the API&apos;s LOCAL_REPOSITORY_ROOTS setting. Offline analysis uses lockfiles when available.
         </p>
       </div>
 
@@ -146,6 +154,14 @@ export default function HomePage() {
       </form>
 
       <div className="grid gap-4 md:grid-cols-2">
+        {!loadingRepos && repos.length === 0 && !error && (
+          <p className="rounded-xl border border-slate-800 bg-slate-900/40 p-5 text-sm text-slate-400">
+            No repositories yet. Connect a local project, GitHub repository, or ZIP archive above.
+          </p>
+        )}
+        {loadingRepos && repos.length === 0 && (
+          <p className="text-sm text-slate-400">Loading repositories...</p>
+        )}
         {repos.map((repo) => (
           <Link
             key={repo.id}

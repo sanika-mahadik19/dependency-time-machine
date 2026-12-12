@@ -13,7 +13,11 @@ class RepositoryCreateRequest(BaseModel):
     source_uri: str = Field(min_length=1, max_length=2048)
     commits: list[str] = Field(default_factory=list, max_length=10)
     test_command: str = Field(default="pytest", min_length=1, max_length=512)
-    python_version: str = Field(default="3.12", max_length=16)
+    python_version: str = Field(
+        default="3.12",
+        max_length=16,
+        pattern=r"^\d+\.\d+(?:\.\d+)?$",
+    )
 
 
 class RepositorySummary(BaseModel):
@@ -53,6 +57,7 @@ class RepositoryDetail(RepositorySummary):
 class RepositoryIngestAccepted(BaseModel):
     repository: RepositorySummary
     job_id: UUID
+    status: str
     poll_url: str
 
 

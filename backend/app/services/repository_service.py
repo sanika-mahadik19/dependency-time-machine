@@ -3,11 +3,13 @@ from __future__ import annotations
 import logging
 import re
 import shutil
+import stat
 import subprocess
 import uuid
 import zipfile
+from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
 
 from fastapi import HTTPException, status
@@ -29,6 +31,7 @@ from app.models.repository import Repository, Snapshot
 
 logger = logging.getLogger(__name__)
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
+MAX_ARCHIVE_ENTRIES = 10_000
 
 
 def _slugify(name: str) -> str:
@@ -80,10 +83,10 @@ def validate_repository_source(source_type: str, source_uri: str) -> str:
                 detail="Invalid Git URL.",
             ) from exc
 
-        path_parts = parsed.path.strip("/").split("/")
-        owner, repository = path_parts if len(path_parts) == 2 else ("", "")
-        if repository.endswith(".git"):
-            repository = repository[:-4]
+        path_match = re.fullmatch(r"/([^/]+)/([^/]+?)(?:\.git)?", parsed.path)
+        owner, repository = path_match.groups() if path_match else ("", "")
+        valid_owner = re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", owner)
+        valid_repository = re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?", repository)
 
         if (
             parsed.scheme != "https"
@@ -93,10 +96,11 @@ def validate_repository_source(source_type: str, source_uri: str) -> str:
             or port not in (None, 443)
             or parsed.query
             or parsed.fragment
-            or "%" in parsed.path
-            or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", owner)
-            or not re.fullmatch(r"[A-Za-z0-9_.-]+", repository)
-            or repository in {".", ".."}
+            or not valid_owner
+            or len(owner) > 39
+            or not valid_repository
+            or ".." in repository
+            or repository.lower().endswith(".git")
         ):
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -111,33 +115,92 @@ def validate_repository_source(source_type: str, source_uri: str) -> str:
 
 
 def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
-    """Extract ZIP archive while strictly preventing ZipSlip path traversal."""
+    """Extract ordinary files and directories without path escapes or special files."""
     dest_resolved = dest_dir.resolve()
     with zipfile.ZipFile(archive_path, "r") as zf:
-        total_uncompressed = sum(info.file_size for info in zf.infolist())
+        members = zf.infolist()
+        if len(members) > MAX_ARCHIVE_ENTRIES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Archive contains too many entries.",
+            )
+        total_uncompressed = sum(info.file_size for info in members)
         if total_uncompressed > MAX_UPLOAD_BYTES * 4:
             raise HTTPException(
                 status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 detail="Archive uncompressed contents exceed safe limit.",
             )
-        for member in zf.infolist():
+        seen_targets: set[str] = set()
+        reserved_names = {
+            "CON",
+            "PRN",
+            "AUX",
+            "NUL",
+            "CONIN$",
+            "CONOUT$",
+            *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10)),
+        }
+        for member in members:
+            name = member.filename
+            posix_name = PurePosixPath(name)
+            windows_name = PureWindowsPath(name)
+            segments = name.rstrip("/").split("/")
+            mode = (member.external_attr >> 16) & 0xFFFF
+            file_type = stat.S_IFMT(mode)
+            if (
+                not name
+                or "\x00" in name
+                or "\\" in name
+                or ":" in name
+                or posix_name.is_absolute()
+                or windows_name.is_absolute()
+                or windows_name.drive
+                or any(segment in {"", ".", ".."} for segment in segments)
+                or any(segment.endswith((" ", ".")) for segment in segments)
+                or any(segment.split(".", 1)[0].upper() in reserved_names for segment in segments)
+                or file_type not in {0, stat.S_IFREG, stat.S_IFDIR}
+                or (member.is_dir() and file_type == stat.S_IFREG)
+                or (not member.is_dir() and file_type == stat.S_IFDIR)
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Blocked unsafe ZIP entry: {name}",
+                )
             try:
-                target = (dest_resolved / member.filename).resolve()
+                target = (dest_resolved / name).resolve()
                 target.relative_to(dest_resolved)
             except (OSError, ValueError) as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Blocked unsafe ZIP entry: {member.filename}",
+                    detail=f"Blocked unsafe ZIP entry: {name}",
                 ) from exc
+            target_key = target.as_posix().casefold()
+            if target_key in seen_targets:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Duplicate ZIP entry: {name}",
+                )
+            seen_targets.add(target_key)
         zf.extractall(dest_resolved)
 
-    # Flatten single top-level directory if zip wrapped everything in one folder
+    # Flatten a wrapper directory only when it contains recognizable project manifests.
     entries = [p for p in dest_resolved.iterdir() if p.name != "__MACOSX"]
     if len(entries) == 1 and entries[0].is_dir():
         inner = entries[0]
-        for child in inner.iterdir():
-            shutil.move(str(child), str(dest_resolved / child.name))
-        inner.rmdir()
+        manifest_names = {
+            "requirements.txt",
+            "pyproject.toml",
+            "poetry.lock",
+            "uv.lock",
+            "setup.py",
+            "setup.cfg",
+            "pipfile",
+        }
+        if any(child.name.lower() in manifest_names for child in inner.iterdir()):
+            for child in inner.iterdir():
+                shutil.move(str(child), str(dest_resolved / child.name))
+            inner.rmdir()
 
 
 def create_repository_record(
@@ -245,9 +308,12 @@ def ingest_snapshot_sync(
     *,
     commit_sha: str | None = None,
     allow_network: bool = True,
+    progress_callback: Callable[[str, int], None] | None = None,
 ) -> Snapshot:
     """Run manifest parsing, resolution, NetworkX graph build, AST scan, and OSV/PyPI enrichment."""
     workdir, resolved_sha, commit_msg = _prepare_repo_checkout(repo, commit_sha)
+    if progress_callback:
+        progress_callback("checkout_ready", 20)
 
     existing = db.scalar(
         select(Snapshot).where(
@@ -260,7 +326,33 @@ def ingest_snapshot_sync(
         return existing
 
     parsed = parse_repository_manifests(workdir)
-    resolution = resolve_requirements(parsed.requirements, allow_network=allow_network)
+    if progress_callback:
+        progress_callback("manifests_parsed", 30)
+        progress_callback("resolving_dependencies", 40)
+    settings = get_settings()
+    resolution = resolve_requirements(
+        parsed.requirements,
+        allow_network=allow_network,
+        python_version=repo.python_version,
+        target_platform=settings.resolution_target_platform,
+        locked_packages=parsed.locked_packages,
+    )
+    if parsed.unsupported_manifests:
+        resolution.success = False
+        resolution.failure_reasons.extend(
+            f"Unsupported dependency manifest: {manifest}"
+            for manifest in parsed.unsupported_manifests
+        )
+    if parsed.warnings:
+        resolution.success = False
+        resolution.failure_reasons.extend(
+            f"Manifest parser warning: {warning}" for warning in parsed.warnings
+        )
+    if progress_callback:
+        progress_callback(
+            "dependencies_resolved" if resolution.success else "resolution_incomplete",
+            70,
+        )
     graph_data = build_dependency_graph(resolution)
 
     snapshot = Snapshot(
@@ -271,10 +363,21 @@ def ingest_snapshot_sync(
         manifest_hashes=parsed.manifest_hashes,
         lockfile_data={
             "warnings": parsed.warnings,
+            "unsupported_manifests": parsed.unsupported_manifests,
             "resolution_success": resolution.success,
             "conflicts": resolution.conflicts,
+            "failure_reasons": resolution.failure_reasons,
+            "unresolved_packages": resolution.unresolved_packages,
+            "environment": resolution.environment,
             "packages": {
-                k: {"version": v.version, "is_direct": v.is_direct, "specifier": v.specifier}
+                k: {
+                    "version": v.version,
+                    "is_direct": v.is_direct,
+                    "specifier": v.specifier,
+                    "source": v.source,
+                    "requires_python": v.requires_python,
+                    "extras": list(v.extras),
+                }
                 for k, v in resolution.packages.items()
             },
         },
@@ -311,6 +414,8 @@ def ingest_snapshot_sync(
         if child_node is None:
             continue
         parent_node = node_map.get(parent_name) if parent_name else None
+        edge = (parent_name, child_name, expr)
+        metadata = resolution.edge_metadata.get(edge, {})
         db.add(
             DependencyEdge(
                 snapshot_id=snapshot.id,
@@ -318,6 +423,8 @@ def ingest_snapshot_sync(
                 child_node_id=child_node.id,
                 constraint_expr=expr[:255],
                 edge_type="direct" if parent_node is None else "transitive",
+                extras=metadata.get("extras", []),
+                environment_marker=metadata.get("environment_marker"),
             )
         )
 
@@ -371,6 +478,14 @@ def ingest_snapshot_sync(
         "direct_count": sum(1 for n in node_map.values() if n.is_direct),
         "api_usage_count": len(usages),
         "vulnerability_count": vuln_count,
+        "resolution_success": resolution.success,
+        "conflict_count": len(resolution.conflicts),
+        "unresolved_count": len(resolution.unresolved_packages),
+        "resolution_conflicts": resolution.conflicts,
+        "resolution_failures": resolution.failure_reasons,
+        "unresolved_packages": resolution.unresolved_packages,
+        "unsupported_manifests": parsed.unsupported_manifests,
+        "resolution_environment": resolution.environment,
     }
     db.commit()
     db.refresh(snapshot)

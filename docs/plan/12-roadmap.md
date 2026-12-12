@@ -6,6 +6,12 @@
 - **Weeks 10–14 (Phases 5–6) = Stretch Scope:** Conflict resolver & ranked upgrade planner, targeted test selection with omission disclosure, minimal repair validation, labelled benchmark dataset & `scikit-learn` baseline evaluation, GitHub App PR reporting with DB approval gate, and Prometheus/Grafana observability.
 - **Explicitly Out of Scope (Future Work):** Multi-language ecosystems (npm/Cargo/Maven), autonomous multi-file code repair/auto-merge, Graph Neural Networks (GNNs), and large-scale cross-repository federated learning.
 
+### Current implementation checkpoint
+
+- The P1-03 parser/resolver implementation is in place: requirements and Poetry/uv lock inputs feed a bounded metadata-only solver. Unsupported or incomplete inputs are surfaced as incomplete rather than complete resolution.
+- The resolver does not install packages or run package build code. Private indexes, VCS/direct URL sources, full target-architecture markers, and complete resolution without an authoritative lockfile or online PyPI metadata remain unsupported.
+- This finalization work is limited to P1-03 correctness, configuration, UI state handling, and verification; it does not begin Phase 2 work.
+
 ---
 
 ## 2. Critical Path
@@ -21,7 +27,7 @@
 |---|---|---|---|---|---|---|
 | `P1-01` | W1 | Scaffold monorepo (`/frontend`, `/backend`, `/sandbox`, `/infra`, `/eval`, `/scripts`), Docker Compose (Postgres 16, Redis 7, API, Worker, UI), `.env.example`. | — | 6 | Infra | `docker compose up -d` starts Postgres, Redis, FastAPI (`/healthz` 200), and Next.js (`/` 200). |
 | `P1-02` | W1 | Implement 15 SQLAlchemy 2.x models (`03-data-model.md`) + `0001_initial_schema.py` Alembic migration. | `P1-01` | 8 | Backend | `alembic upgrade head && alembic downgrade base && alembic upgrade head` exits `0`. |
-| `P1-03` | W1–2 | Build `manifest_parser.py` (`requirements.txt` + `pyproject.toml`) and `resolver.py` (`pip-tools` dry-run). | `P1-01` | 8 | Backend | Unit tests pass on 6+ manifest variants (`-r`, extras, PEP 621, Poetry) in `< 5s`. |
+| `P1-03` | W1–2 | Build `manifest_parser.py` (`requirements*.txt`, PEP 621 / Poetry `pyproject.toml`, `poetry.lock`, `uv.lock`) and a metadata-only PyPI backtracking resolver. | `P1-01` | 8 | Backend | Unit tests cover transitive edges, successful backtracking, conflicts, marker limits, offline lock resolution, malformed/incomplete results, and parser safety without invoking pip or package build code. |
 | `P1-04` | W2 | Build `graph_builder.py` (NetworkX DiGraph, depth, snapshot diff) + `POST /repositories`, `GET /snapshots/{id}/graph`, `GET /snapshots/diff`, `GET /jobs/{id}`. | `P1-02`, `P1-03` | 10 | Backend | Ingesting `fixture_pydantic_break` persists `Snapshot`, `PackageNode`s, `DependencyEdge`s; diff API returns exact delta. |
 | `P1-05` | W2–3 | Scaffold Next.js App Router, Tailwind, shadcn/ui, `api-client.ts`, Repo List (`/`), Repo Overview (`/repos/[repoId]`). | `P1-01`, `P1-04` | 10 | Frontend | Uploading/connecting a repo via UI polls job to completion and renders snapshot list. |
 | `P1-06` | W3 | Implement Temporal Graph View (`/graph` with React Flow + `dagre`) and Package Version Comparison (`/compare`). | `P1-04`, `P1-05` | 10 | Frontend | React Flow renders nodes/edges, highlights snapshot diff, and `/compare` lists available PyPI versions. |
@@ -31,7 +37,7 @@
 |---|---|---|---|---|---|---|
 | `P2-01` | W4 | Build `ast_usage_scanner.py` (Python `ast` + `libcst`) extracting `ApiUsage` rows with `file:line:col` and import alias resolution. | `P1-02` | 10 | Backend | Scanner detects `BaseModel.dict()` and `BaseSettings` across aliases in `fixture_pydantic_break`. |
 | `P2-02` | W4 | Seed `curated_api_changes.json` (8+ core Python libs) + `api_compat.py` matcher emitting `Finding(evidence_type='static')`. | `P1-02`, `P2-01` | 8 | Backend | Static check flags `pydantic` 1->2 breakages with `uncertainty` string and zero false positives on `fixture_clean_patch`. |
-| `P2-03` | W4–5 | Implement `osv_client.py` (batch query + 24h DB cache) and `pypi_client.py` (release metadata + ETag cache) + Graph Blast Radius reverse-BFS. | `P1-04` | 8 | Backend | Mocked & live OSV lookup stores `VulnerabilityRecord`s; blast radius lists reachable upstream packages & files. |
+| `P2-03` | W4–5 | Implement `osv_client.py` (batch query + 24h DB cache) and `pypi_client.py` (release metadata + bounded process-local TTL cache) + Graph Blast Radius reverse-BFS. | `P1-04` | 8 | Backend | Mocked & live OSV lookup stores `VulnerabilityRecord`s; blast radius lists reachable upstream packages & files. |
 | `P2-04` | W5 | Implement transparent rule-based Risk Engine (`risk/rules.py` `R01`–`R11`) + `POST /scenarios` endpoint + Frontend `EvidenceBadge` / `RiskBadge`. | `P2-02`, `P2-03` | 10 | Backend + FE | Scenario creation returns exact `static_risk_score` and `static_risk_reasons` matching worked examples A–C (`06`). |
 
 ### Phase 3 — Isolated Upgrade Simulation (Weeks 6–7)
