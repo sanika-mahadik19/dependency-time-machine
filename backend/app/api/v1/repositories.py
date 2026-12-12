@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import shutil
+from datetime import UTC, datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -24,21 +26,32 @@ from app.services.repository_service import (
     MAX_UPLOAD_BYTES,
     _safe_extract_zip,
     create_repository_record,
+    validate_repository_source,
 )
 from app.workers.celery_app import is_broker_reachable
 from app.workers.tasks import ingest_repository_task
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _dispatch_ingest(job: Job, repo: Repository, commits: list[str] | None = None) -> None:
     if not is_broker_reachable():
+        job.status = "failed"
+        job.current_step = "dispatch_failed"
+        job.error_message = "Celery broker is unavailable; ingestion was not queued."
+        job.finished_at = datetime.now(UTC)
+        logger.warning("Ingestion job %s was not dispatched because the broker is unavailable", job.id)
         return
     try:
         async_res = ingest_repository_task.delay(str(job.id), str(repo.id), commits)
         job.celery_task_id = async_res.id
     except Exception:
-        pass
+        job.status = "failed"
+        job.current_step = "dispatch_failed"
+        job.error_message = "Ingestion task could not be enqueued."
+        job.finished_at = datetime.now(UTC)
+        logger.exception("Failed to enqueue ingestion job %s", job.id)
 
 
 @router.post(
@@ -51,11 +64,12 @@ def register_repository(
     db: Session = Depends(get_db),
 ) -> RepositoryIngestAccepted:
     """Register a repository via local path or Git URL and enqueue initial ingestion."""
+    source_uri = validate_repository_source(payload.source_type, payload.source_uri)
     repo, job = create_repository_record(
         db,
         name=payload.name,
         source_type=payload.source_type,
-        source_uri=payload.source_uri,
+        source_uri=source_uri,
         test_command=payload.test_command,
         python_version=payload.python_version,
     )
@@ -111,6 +125,7 @@ async def upload_repository_zip(
         _safe_extract_zip(zip_path, workspace_dir)
     except Exception:
         shutil.rmtree(storage_dir, ignore_errors=True)
+        db.delete(job)
         db.delete(repo)
         db.commit()
         raise
@@ -182,4 +197,8 @@ def create_snapshots(
     db.refresh(job)
     _dispatch_ingest(job, repo, payload.commit_shas)
     db.commit()
-    return JobAcceptedResponse(job_id=job.id, status="queued", poll_url=f"/api/v1/jobs/{job.id}")
+    return JobAcceptedResponse(
+        job_id=job.id,
+        status=job.status,
+        poll_url=f"/api/v1/jobs/{job.id}",
+    )

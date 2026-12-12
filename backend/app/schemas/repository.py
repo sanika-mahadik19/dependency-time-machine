@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class RepositoryCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=255)
     source_type: Literal["local_path", "git_url"]
-    source_uri: str = Field(min_length=1)
+    source_uri: str = Field(min_length=1, max_length=2048)
     commits: list[str] = Field(default_factory=list, max_length=10)
     test_command: str = Field(default="pytest", min_length=1, max_length=512)
     python_version: str = Field(default="3.12", max_length=16)

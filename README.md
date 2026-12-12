@@ -167,6 +167,9 @@ The test configuration is defined in `backend/pyproject.toml`.
 - Keep environment variables and real credentials out of Git.
 - Use `.env.example` as the environment configuration template.
 - Keep generated directories such as virtual environments, caches, and `node_modules` out of version control.
+- Local-path repository ingestion is restricted to `LOCAL_REPOSITORY_ROOTS` (a JSON list of paths; empty by default). In Docker, permitted repository directories must be mounted into the API container.
+- Git URL ingestion accepts public HTTPS GitHub repository URLs only; do not include credentials in a repository URL.
+- Offline ingestion tests use isolated temporary databases and explicitly stub Celery dispatch. They parse fixture source statically and do not run fixture tests or install fixture dependencies.
 - Refer to the `docs/plan/` directory for architecture, module designs, API specifications, testing strategy, and implementation roadmap.
 
 ## Project Status

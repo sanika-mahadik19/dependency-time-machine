@@ -8,6 +8,7 @@ import uuid
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException, status
 from packaging.utils import canonicalize_name
@@ -35,6 +36,80 @@ def _slugify(name: str) -> str:
     return f"{base}-{uuid.uuid4().hex[:6]}"
 
 
+def validate_repository_source(source_type: str, source_uri: str) -> str:
+    """Validate local sources against configured roots and limit Git URLs to GitHub."""
+    if source_uri != source_uri.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Repository source must not contain surrounding whitespace.",
+        )
+
+    if source_type == "local_path":
+        try:
+            source_path = Path(source_uri).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Local repository path does not exist or cannot be resolved.",
+            ) from exc
+
+        if not source_path.is_dir():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Local repository source must be a directory.",
+            )
+
+        allowed_roots = [root.expanduser().resolve() for root in get_settings().local_repository_roots]
+        if not any(
+            source_path == root or root in source_path.parents
+            for root in allowed_roots
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Local repository path is outside the configured allowed roots.",
+            )
+        return str(source_path)
+
+    if source_type == "git_url":
+        try:
+            parsed = urlsplit(source_uri)
+            port = parsed.port
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid Git URL.",
+            ) from exc
+
+        path_parts = parsed.path.strip("/").split("/")
+        owner, repository = path_parts if len(path_parts) == 2 else ("", "")
+        if repository.endswith(".git"):
+            repository = repository[:-4]
+
+        if (
+            parsed.scheme != "https"
+            or parsed.hostname != "github.com"
+            or parsed.username is not None
+            or parsed.password is not None
+            or port not in (None, 443)
+            or parsed.query
+            or parsed.fragment
+            or "%" in parsed.path
+            or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", owner)
+            or not re.fullmatch(r"[A-Za-z0-9_.-]+", repository)
+            or repository in {".", ".."}
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Git source must be a GitHub HTTPS URL in owner/repository form.",
+            )
+        return source_uri
+
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Unsupported repository source type.",
+    )
+
+
 def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
     """Extract ZIP archive while strictly preventing ZipSlip path traversal."""
     dest_resolved = dest_dir.resolve()
@@ -46,12 +121,14 @@ def _safe_extract_zip(archive_path: Path, dest_dir: Path) -> None:
                 detail="Archive uncompressed contents exceed safe limit.",
             )
         for member in zf.infolist():
-            target = (dest_resolved / member.filename).resolve()
-            if not str(target).startswith(str(dest_resolved)):
+            try:
+                target = (dest_resolved / member.filename).resolve()
+                target.relative_to(dest_resolved)
+            except (OSError, ValueError) as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Blocked unsafe ZIP entry: {member.filename}",
-                )
+                ) from exc
         zf.extractall(dest_resolved)
 
     # Flatten single top-level directory if zip wrapped everything in one folder

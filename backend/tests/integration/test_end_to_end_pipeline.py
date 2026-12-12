@@ -7,16 +7,20 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
+from app.api.v1 import repositories as repositories_api
 from app.config import get_settings
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import create_app
+from app.models.analysis import ApiUsage
+from app.models.graph import DependencyEdge, PackageNode
 from app.models.repository import Repository
 from app.sandbox_runner.docker_runner import SandboxExecutionResult
 from app.sandbox_runner.junit_parser import ParsedJUnitResult, TestCaseOutcome
+from app.services import repository_service
 from app.services.repository_service import ingest_snapshot_sync
 from app.services.scenario_service import execute_scenario_simulation
 
@@ -36,6 +40,28 @@ def test_client_and_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     settings = get_settings()
     monkeypatch.setattr(settings, "repo_storage_root", tmp_path / "repos")
     monkeypatch.setattr(settings, "sandbox_worktree_root", tmp_path / "worktrees")
+    monkeypatch.setattr(
+        repositories_api,
+        "_dispatch_ingest",
+        lambda *args, **kwargs: None,
+    )
+    resolver = repository_service.resolve_requirements
+
+    def offline_resolver(requirements, *, allow_network=False, timeout_seconds=90):
+        assert allow_network is False, "Integration tests must not run pip resolution."
+        return resolver(requirements, allow_network=False, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(repository_service, "resolve_requirements", offline_resolver)
+    monkeypatch.setattr(
+        repository_service,
+        "fetch_pypi_package_info",
+        lambda *args, **kwargs: pytest.fail("Offline integration tests must not query PyPI."),
+    )
+    monkeypatch.setattr(
+        repository_service,
+        "query_osv_batch",
+        lambda *args, **kwargs: pytest.fail("Offline integration tests must not query OSV."),
+    )
 
     app = create_app()
 
@@ -50,6 +76,65 @@ def test_client_and_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     client = TestClient(app)
     yield client, TestingSession
     engine.dispose()
+
+
+def test_offline_clean_fixture_ingestion(test_client_and_db) -> None:
+    client, TestingSession = test_client_and_db
+
+    fixture_dir = FIXTURES_DIR / "fixture_clean_patch"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for file in fixture_dir.rglob("*"):
+            if file.is_file() and "__pycache__" not in file.parts:
+                zf.write(file, arcname=file.relative_to(fixture_dir).as_posix())
+    buf.seek(0)
+
+    upload_resp = client.post(
+        "/api/v1/repositories/upload",
+        data={"name": "clean-patch", "test_command": "pytest"},
+        files={"archive": ("fixture_clean_patch.zip", buf.getvalue(), "application/zip")},
+    )
+    assert upload_resp.status_code == 202
+    repo_id = uuid.UUID(upload_resp.json()["repository"]["id"])
+    job_id = upload_resp.json()["job_id"]
+    assert client.get(f"/api/v1/jobs/{job_id}").json()["status"] == "queued"
+
+    with TestingSession() as db:
+        repo = db.get(Repository, repo_id)
+        assert repo is not None
+        snap = ingest_snapshot_sync(db, repo, allow_network=False)
+
+        requests_node = db.scalar(
+            select(PackageNode).where(
+                PackageNode.snapshot_id == snap.id,
+                PackageNode.name == "requests",
+            )
+        )
+        assert requests_node is not None
+        assert requests_node.is_direct is True
+        assert requests_node.resolved_version == "2.31.0"
+        assert requests_node.source == "manifest_only"
+        assert snap.lockfile_data["resolution_success"] is False
+
+        edges = db.scalars(
+            select(DependencyEdge).where(DependencyEdge.snapshot_id == snap.id)
+        ).all()
+        assert len(edges) == 1
+        assert edges[0].parent_node_id is None
+        assert edges[0].child_node_id == requests_node.id
+        assert edges[0].edge_type == "direct"
+
+        usages = db.scalars(
+            select(ApiUsage).where(
+                ApiUsage.snapshot_id == snap.id,
+                ApiUsage.package_name == "requests",
+            )
+        ).all()
+        assert any(
+            usage.file_path == "app/client.py"
+            and usage.symbol_path == "requests.Session"
+            for usage in usages
+        )
 
 
 def test_full_ingest_scenario_simulation_report_and_approval(test_client_and_db) -> None:
