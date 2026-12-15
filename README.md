@@ -146,6 +146,14 @@ This configuration includes:
 - Celery worker
 - Frontend application
 
+The local Compose worker mounts `/var/run/docker.sock` so it can launch sandbox
+containers. Access to this socket effectively grants control of the Docker
+daemon: compromised worker code can start privileged or host-mounted containers
+and may take over the Docker host/VM. Treat the worker and its queue as trusted
+local-development components; the sandbox container boundary does not protect
+the host from a compromised worker. Do not expose this socket to untrusted
+workers or use this Compose setup as a production isolation boundary.
+
 To stop the services:
 
 ```bash

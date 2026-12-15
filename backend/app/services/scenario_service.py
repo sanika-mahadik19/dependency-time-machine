@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException, status
+from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -72,6 +73,20 @@ def _extract_pinned_version(specifier: str) -> str | None:
     return s if s and s[0].isdigit() else None
 
 
+def _normalize_target_specifier(package: str, specifier: str) -> tuple[str, str]:
+    raw_spec = specifier.strip()
+    if raw_spec and raw_spec[0].isdigit():
+        raw_spec = f"=={raw_spec}"
+    try:
+        req = Requirement(f"{package}{raw_spec}")
+    except InvalidRequirement as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid target package constraint for '{package}': {specifier!r}",
+        ) from exc
+    return canonicalize_name(req.name), str(req.specifier) + (f"; {req.marker}" if req.marker else "")
+
+
 def create_upgrade_scenario(
     db: Session,
     *,
@@ -90,7 +105,10 @@ def create_upgrade_scenario(
             detail="Base snapshot not found for repository",
         )
 
-    norm_targets = {canonicalize_name(k): v for k, v in target_packages.items()}
+    norm_targets: dict[str, str] = {}
+    for k, v in target_packages.items():
+        norm_pkg, norm_spec = _normalize_target_specifier(k, v)
+        norm_targets[norm_pkg] = norm_spec
     nodes, graph_info = _reconstruct_graph(db, snap.id)
     node_map: dict[str, PackageNode] = graph_info["node_map"]
 
@@ -300,6 +318,14 @@ def execute_scenario_simulation(
     baseline_run: TestRun | None = None
     upgraded_run: TestRun | None = None
 
+    _INFRA_ERRORS = {
+        "docker_unavailable",
+        "docker_daemon_unavailable",
+        "docker_execution_failed",
+        "invalid_test_command",
+        "invalid_run_id",
+        "invalid_target_requirements",
+    }
     with temporary_worktree(repo_workspace, f"{scenario.id}-base", snap.commit_sha) as wt_base:
         if run_baseline:
             base_res = runner(
@@ -309,6 +335,10 @@ def execute_scenario_simulation(
                 test_command=repo.test_command,
             )
             baseline_run = _persist_test_run(db, scenario.id, "baseline", base_res)
+            if base_res.error_reason in _INFRA_ERRORS:
+                scenario.status = ScenarioStatus.FAILED
+                db.commit()
+                raise RuntimeError(f"Baseline sandbox error ({base_res.error_reason}): {base_res.logs_excerpt}")
 
     with temporary_worktree(repo_workspace, f"{scenario.id}-upg", snap.commit_sha) as wt_upg:
         upg_res = runner(
@@ -318,6 +348,10 @@ def execute_scenario_simulation(
             test_command=repo.test_command,
         )
         upgraded_run = _persist_test_run(db, scenario.id, "upgraded", upg_res)
+        if upg_res.error_reason in _INFRA_ERRORS:
+            scenario.status = ScenarioStatus.FAILED
+            db.commit()
+            raise RuntimeError(f"Upgraded sandbox error ({upg_res.error_reason}): {upg_res.logs_excerpt}")
 
     base_cases = baseline_run.test_cases if baseline_run else []
     upg_cases = upgraded_run.test_cases if upgraded_run else []
@@ -368,12 +402,33 @@ def execute_scenario_simulation(
             }
         )
 
+    snap_nodes = db.scalars(select(PackageNode).where(PackageNode.snapshot_id == snap.id)).all()
+    snap_node_ids = {n.id: n for n in snap_nodes}
+    snap_vulns = (
+        db.scalars(
+            select(VulnerabilityRecord).where(
+                VulnerabilityRecord.package_node_id.in_(snap_node_ids.keys())
+            )
+        ).all()
+        if snap_node_ids
+        else []
+    )
+    target_pkg_names = {canonicalize_name(p) for p in scenario.target_packages}
+    unresolved_hi_crit = 0
+    for vuln in snap_vulns:
+        sev_val = vuln.severity.value if hasattr(vuln.severity, "value") else str(vuln.severity)
+        if sev_val not in {"high", "critical"}:
+            continue
+        node = snap_node_ids.get(vuln.package_node_id) if vuln.package_node_id else None
+        if node and node.name not in target_pkg_names:
+            unresolved_hi_crit += 1
+
     obs_level, obs_reasons = evaluate_observed_risk(
         install_exit_code=upg_res.install_exit_code,
         test_error_count=upgraded_run.error_count if upgraded_run else 0,
         newly_failing_count=len(diff.newly_failing),
         unexecuted_tests_count=len(diff.unexecuted_tests),
-        unresolved_high_crit_vulns=0,
+        unresolved_high_crit_vulns=unresolved_hi_crit,
     )
     scenario.observed_risk_level = RiskLevel(obs_level)
     scenario.observed_risk_reasons = obs_reasons
@@ -566,6 +621,8 @@ def record_approval(
     approved_by: str,
     payload_preview: str,
     confirm_payload_hash: str,
+    approval_status: str = "approved",
+    reviewer_comment: str = "",
 ) -> Approval:
     """Persist explicit human approval + immutable AuditLog before external GitHub side effects."""
     computed_hash = hashlib.sha256(payload_preview.encode("utf-8")).hexdigest()
@@ -581,6 +638,8 @@ def record_approval(
         payload_hash=computed_hash,
         payload_preview=payload_preview,
         approved_by=approved_by,
+        status=approval_status,
+        reviewer_comment=reviewer_comment,
     )
     db.add(approval)
     db.flush()

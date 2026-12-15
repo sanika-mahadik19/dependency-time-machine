@@ -113,12 +113,25 @@ export interface JobStatusResponse {
   result_ref: Record<string, unknown>;
 }
 
+export interface ApiUsageDTO {
+  id: string;
+  snapshot_id: string;
+  package_name: string;
+  file_path: string;
+  line_number: number;
+  col_offset: number;
+  symbol_path: string;
+  usage_kind: string;
+  snippet: string;
+}
+
 export interface PackageVersionComparison {
   snapshot_id: string;
   package_name: string;
   current_version: string | null;
   available_versions: string[];
   latest_version: string | null;
+  metadata_error?: string | null;
   api_changes: Array<{
     symbol_path: string;
     change_type: string;
@@ -128,6 +141,7 @@ export interface PackageVersionComparison {
     file_path: string;
     line_number: number;
   }>;
+  api_usages?: ApiUsageDTO[];
   osv_advisories: Array<{
     id: string;
     advisory_id: string;
@@ -140,4 +154,60 @@ export interface PackageVersionComparison {
     direct_dependents?: string[];
     sample_paths?: string[];
   };
+}
+
+export interface TestRunSummary {
+  id: string;
+  run_role: string;
+  container_image: string;
+  command: string;
+  exit_code: number;
+  duration_ms: number;
+  total_tests: number;
+  passed_count: number;
+  failed_count: number;
+  error_count: number;
+  skipped_count: number;
+  unexecuted_tests: string[];
+  logs_excerpt: string;
+}
+
+export interface TestCaseDiffItem {
+  nodeid: string;
+  status: string;
+  duration_ms: number;
+  error_type: string;
+  message: string;
+  traceback: string;
+}
+
+export interface RecommendationDTO {
+  id: string;
+  rank: number;
+  plan_type: string;
+  candidate_plan: Record<string, unknown>;
+  evidence_type: EvidenceType;
+  validation_status: string;
+  rationale: string;
+  trade_offs: Record<string, unknown>;
+}
+
+export interface ApprovalDTO {
+  id: string;
+  action: string;
+  target_ref: string;
+  payload_hash: string;
+  approved_by: string;
+  status: string;
+  reviewer_comment: string;
+  approved_at: string;
+  executed_at: string | null;
+}
+
+export interface AuditLogDTO {
+  id: string;
+  actor: string;
+  event_type: string;
+  event_metadata: Record<string, unknown>;
+  created_at: string;
 }

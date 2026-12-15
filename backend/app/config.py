@@ -48,6 +48,16 @@ class Settings(BaseSettings):
     github_app_id: str = ""
     github_webhook_secret: str = ""
     github_private_key_path: str = ""
+    approval_reviewer_allowlist: list[str] = Field(
+        default_factory=lambda: ["local-reviewer"]
+    )
+
+    def model_post_init(self, __context: object) -> None:
+        project_root = Path(__file__).resolve().parents[2]
+        for field_name in ("repo_storage_root", "sandbox_worktree_root"):
+            path = getattr(self, field_name)
+            if not path.is_absolute():
+                setattr(self, field_name, (project_root / path).resolve())
 
 
 @lru_cache(maxsize=1)

@@ -88,6 +88,8 @@ class PackageVersionComparison(BaseModel):
     current_version: str | None = None
     available_versions: list[str] = Field(default_factory=list)
     latest_version: str | None = None
+    metadata_error: str | None = None
     api_changes: list[dict] = Field(default_factory=list)
+    api_usages: list[ApiUsageDTO] = Field(default_factory=list)
     osv_advisories: list[VulnerabilityDTO] = Field(default_factory=list)
     blast_radius: dict = Field(default_factory=dict)

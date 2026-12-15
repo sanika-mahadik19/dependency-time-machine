@@ -17,6 +17,7 @@ from packaging.utils import canonicalize_name
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.analyzers import osv_client as osv_client_module
 from app.analyzers.ast_usage_scanner import scan_repository_usages
 from app.analyzers.graph_builder import build_dependency_graph
 from app.analyzers.manifest_parser import parse_repository_manifests
@@ -32,6 +33,41 @@ from app.models.repository import Repository, Snapshot
 logger = logging.getLogger(__name__)
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_ARCHIVE_ENTRIES = 10_000
+
+
+def safe_delete_repository_storage(storage_path: str | Path) -> None:
+    """Delete a repository directory only when it is canonically inside the configured root."""
+    settings = get_settings()
+    root = settings.repo_storage_root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    candidate = Path(storage_path).resolve(strict=False)
+    if candidate == root:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Refusing to delete the repository storage root.",
+        )
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Repository storage path escapes the configured storage root.",
+        ) from exc
+    if not candidate.exists():
+        return
+    if not candidate.is_dir():
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Repository storage path is not a directory.",
+        )
+    try:
+        shutil.rmtree(candidate)
+    except OSError as exc:
+        logger.error("Failed to delete repository storage at %s", candidate)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Failed to delete repository storage.",
+        ) from exc
 
 
 def _slugify(name: str) -> str:
@@ -447,7 +483,9 @@ def ingest_snapshot_sync(
 
     # OSV batch query for resolved packages
     vuln_count = 0
+    osv_status = "not_requested"
     if allow_network:
+        osv_status = "checking"
         versioned = [
             (name, node.resolved_version)
             for name, node in node_map.items()
@@ -471,6 +509,7 @@ def ingest_snapshot_sync(
                         summary=v["summary"],
                     )
                 )
+        osv_status = osv_client_module.last_query_status
 
     snapshot.stats = {
         "node_count": len(node_map),
@@ -486,6 +525,7 @@ def ingest_snapshot_sync(
         "unresolved_packages": resolution.unresolved_packages,
         "unsupported_manifests": parsed.unsupported_manifests,
         "resolution_environment": resolution.environment,
+        "vulnerability_data_status": osv_status,
     }
     db.commit()
     db.refresh(snapshot)

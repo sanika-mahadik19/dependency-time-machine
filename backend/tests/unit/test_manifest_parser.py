@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from app.analyzers.manifest_parser import parse_repository_manifests
 
 
@@ -184,6 +186,31 @@ requires-dist = []
     assert "uv.lock" in uv_result.manifest_hashes
 
 
+def test_uv_lock_preserves_package_resolution_markers(tmp_path: Path) -> None:
+    (tmp_path / "uv.lock").write_text(
+        """
+version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "shared"
+version = "1.0"
+resolution-markers = "python_full_version < '3.13'"
+
+[[package]]
+name = "shared"
+version = "2.0"
+resolution-markers = "python_full_version >= '3.13'"
+"""
+    )
+
+    result = parse_repository_manifests(tmp_path)
+    packages = {package.version: package for package in result.locked_packages}
+
+    assert packages["1.0"].resolution_markers == ("python_full_version < '3.13'",)
+    assert packages["2.0"].resolution_markers == ("python_full_version >= '3.13'",)
+
+
 def test_poetry_lock_without_dependency_version_is_reported(tmp_path: Path) -> None:
     (tmp_path / "poetry.lock").write_text(
         """
@@ -208,3 +235,60 @@ def test_reports_unsupported_manifest_and_empty_repository(tmp_path: Path) -> No
 
     empty = parse_repository_manifests(tmp_path / "empty")
     assert empty.unsupported_manifests == ["No supported Python dependency manifest found"]
+
+
+@pytest.mark.parametrize("filename", ["Pipfile", "pipfile", "PIPFILE"])
+def test_detects_pipfile_case_insensitively(tmp_path: Path, filename: str) -> None:
+    (tmp_path / filename).write_text("[[source]]\nurl = \"https://pypi.org/simple\"\n")
+
+    result = parse_repository_manifests(tmp_path)
+
+    assert result.unsupported_manifests == ["pipfile"]
+
+
+@pytest.mark.parametrize("filename", ["Pipfile.lock", "pipfile.lock", "PIPFILE.LOCK"])
+def test_detects_pipfile_lock_case_insensitively(tmp_path: Path, filename: str) -> None:
+    (tmp_path / filename).write_text("{}")
+
+    result = parse_repository_manifests(tmp_path)
+
+    assert result.unsupported_manifests == ["pipfile.lock"]
+
+
+def test_setup_cfg_tool_configuration_is_not_reported_as_dependency_manifest(tmp_path: Path) -> None:
+    (tmp_path / "setup.cfg").write_text(
+        """
+[tool:pytest]
+addopts = -q
+
+[flake8]
+max-line-length = 100
+
+[coverage:run]
+source = app
+"""
+    )
+    (tmp_path / "requirements.txt").write_text("requests>=2\n")
+
+    result = parse_repository_manifests(tmp_path)
+
+    assert "setup.cfg" not in result.unsupported_manifests
+    assert "requests" in {requirement.name for requirement in result.requirements}
+
+
+def test_setup_cfg_dependency_configuration_is_reported_as_unsupported(tmp_path: Path) -> None:
+    (tmp_path / "setup.cfg").write_text(
+        """
+[options]
+install_requires =
+    requests>=2
+
+[options.extras_require]
+dev =
+    pytest>=8
+"""
+    )
+
+    result = parse_repository_manifests(tmp_path)
+
+    assert result.unsupported_manifests == ["setup.cfg"]

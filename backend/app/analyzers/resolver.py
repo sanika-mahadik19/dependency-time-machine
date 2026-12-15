@@ -261,6 +261,18 @@ def _release_supports_python(requires_python: str, environment: dict[str, str]) 
         return False
 
 
+def _resolution_markers_apply(
+    package: LockedPackage,
+    environment: dict[str, str],
+) -> bool:
+    if not package.resolution_markers:
+        return True
+    return any(
+        _marker_applies(marker, environment)
+        for marker in package.resolution_markers
+    )
+
+
 def _requires_dist(info: dict[str, Any]) -> list[str]:
     raw_dependencies = info.get("requires_dist")
     if raw_dependencies is None:
@@ -490,6 +502,7 @@ def resolve_requirements(
                     package
                     for package in locked_by_name.get(name, [])
                     if package.version == version
+                    and _resolution_markers_apply(package, environment)
                 ),
                 None,
             )
@@ -511,6 +524,7 @@ def resolve_requirements(
                     for constraint in constraints
                 )
                 and _release_supports_python(package.requires_python, environment)
+                and _resolution_markers_apply(package, environment)
             }
             if not locked_versions:
                 conflicts.append(
@@ -586,6 +600,7 @@ def resolve_requirements(
                         package
                         for package in locked_by_name.get(name, [])
                         if package.version == version
+                        and _resolution_markers_apply(package, environment)
                     ),
                     None,
                 )
@@ -723,6 +738,7 @@ def resolve_requirements(
                         package.source
                         for package in locked_by_name.get(name, [])
                         if package.version == version
+                        and _resolution_markers_apply(package, environment)
                     ),
                     "lockfile",
                 )

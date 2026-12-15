@@ -11,8 +11,10 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
+from app.models.analysis import VulnerabilityRecord
 from app.models.governance import Job
 from app.models.repository import Repository, Snapshot
+from app.models.simulation import UpgradeScenario
 from app.schemas.common import JobAcceptedResponse, PaginatedResponse
 from app.schemas.repository import (
     RepositoryCreateRequest,
@@ -26,6 +28,7 @@ from app.services.repository_service import (
     MAX_UPLOAD_BYTES,
     _safe_extract_zip,
     create_repository_record,
+    safe_delete_repository_storage,
     validate_repository_source,
 )
 from app.workers.celery_app import is_broker_reachable
@@ -163,6 +166,47 @@ def list_repositories(
     )
 
 
+@router.get("/dashboard/summary")
+def get_dashboard_summary(db: Session = Depends(get_db)) -> dict:
+    """Return aggregate dashboard metrics from persisted repository data."""
+    repository_count = db.scalar(select(func.count()).select_from(Repository)) or 0
+    snapshot_count = db.scalar(select(func.count()).select_from(Snapshot)) or 0
+    pending_simulations = db.scalar(
+        select(func.count())
+        .select_from(UpgradeScenario)
+        .where(UpgradeScenario.status.in_(("pending", "resolving", "simulating")))
+    ) or 0
+    vulnerability_count = db.scalar(select(func.count()).select_from(VulnerabilityRecord)) or 0
+    failed_jobs = db.scalar(
+        select(func.count()).select_from(Job).where(Job.status == "failed")
+    ) or 0
+    recent_scenarios = db.scalars(
+        select(UpgradeScenario)
+        .order_by(UpgradeScenario.created_at.desc())
+        .limit(5)
+    ).all()
+    return {
+        "repository_count": repository_count,
+        "snapshot_count": snapshot_count,
+        "pending_simulations": pending_simulations,
+        "vulnerability_count": vulnerability_count,
+        "failed_jobs": failed_jobs,
+        "recent_scenarios": [
+            {
+                "id": str(item.id),
+                "repository_id": str(item.repository_id),
+                "name": item.name,
+                "status": item.status.value if hasattr(item.status, "value") else str(item.status),
+                "static_risk_level": (
+                    item.static_risk_level.value if item.static_risk_level else None
+                ),
+                "created_at": item.created_at.isoformat(),
+            }
+            for item in recent_scenarios
+        ],
+    }
+
+
 @router.get("/repositories/{repo_id}", response_model=RepositoryDetail)
 def get_repository(repo_id: UUID, db: Session = Depends(get_db)) -> RepositoryDetail:
     repo = db.get(Repository, repo_id)
@@ -176,6 +220,45 @@ def get_repository(repo_id: UUID, db: Session = Depends(get_db)) -> RepositoryDe
     detail = RepositoryDetail.model_validate(repo)
     detail.snapshots = [SnapshotSummary.model_validate(s) for s in snaps]
     return detail
+
+
+@router.delete("/repositories/{repo_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_repository(repo_id: UUID, db: Session = Depends(get_db)) -> None:
+    repo = db.get(Repository, repo_id)
+    if repo is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
+    active_jobs = db.scalars(
+        select(Job).where(
+            Job.repository_id == repo_id,
+            Job.status.in_(("queued", "running")),
+        )
+    ).all()
+    if active_jobs:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Repository has queued or running jobs and cannot be deleted.",
+        )
+    storage_path = Path(repo.storage_path)
+    from app.config import get_settings
+
+    root = get_settings().repo_storage_root.resolve()
+    candidate = storage_path.resolve(strict=False)
+    if candidate == root:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Refusing to delete the repository storage root.",
+        )
+    try:
+        candidate.relative_to(root)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Repository storage path escapes the configured storage root.",
+        ) from exc
+
+    db.delete(repo)
+    db.commit()
+    safe_delete_repository_storage(storage_path)
 
 
 @router.post(

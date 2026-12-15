@@ -14,6 +14,8 @@ export default function RepoOverviewPage() {
   const [pkgName, setPkgName] = useState("");
   const [targetSpec, setTargetSpec] = useState("");
   const [scenarioName, setScenarioName] = useState("");
+  const [creatingScenario, setCreatingScenario] = useState(false);
+  const [scenarioError, setScenarioError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -49,12 +51,20 @@ export default function RepoOverviewPage() {
   const handleCreateScenario = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!latestSnap) return;
-    const created = await dtmApi.createScenario(repoId, {
-      base_snapshot_id: latestSnap.id,
-      name: scenarioName || `Upgrade ${pkgName} ${targetSpec}`,
-      target_packages: { [pkgName.trim()]: targetSpec.trim() },
-    });
-    router.push(`/repos/${repoId}/scenarios/${created.id}`);
+    setScenarioError(null);
+    setCreatingScenario(true);
+    try {
+      const created = await dtmApi.createScenario(repoId, {
+        base_snapshot_id: latestSnap.id,
+        name: scenarioName || `Upgrade ${pkgName.trim()} ${targetSpec.trim()}`,
+        target_packages: { [pkgName.trim()]: targetSpec.trim() },
+      });
+      router.push(`/repos/${repoId}/scenarios/${created.id}`);
+    } catch (cause) {
+      setScenarioError(cause instanceof Error ? cause.message : "Failed to create scenario.");
+    } finally {
+      setCreatingScenario(false);
+    }
   };
 
   if (loading) {
@@ -77,23 +87,39 @@ export default function RepoOverviewPage() {
             {repo.source_uri} • {repo.snapshots.length} snapshot(s)
           </p>
         </div>
-        {latestSnap && (
-          <div className="flex gap-3">
+        <div className="flex flex-wrap gap-3">
+          {latestSnap && (
+            <>
+              <Link
+                href={`/repos/${repoId}/graph?snapshot=${latestSnap.id}`}
+                className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2 text-sm text-sky-300 hover:bg-sky-500/25"
+              >
+                Open Temporal Graph
+              </Link>
+              <Link
+                href={`/repos/${repoId}/compare?snapshot=${latestSnap.id}`}
+                className="rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-sm text-slate-200 hover:border-slate-500"
+              >
+                Compare Package Versions
+              </Link>
+            </>
+          )}
+          {scenarios.length >= 2 && (
             <Link
-              href={`/repos/${repoId}/graph?snapshot=${latestSnap.id}`}
-              className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2 text-sm text-sky-300 hover:bg-sky-500/25"
-            >
-              Open Temporal Graph
-            </Link>
-            <Link
-              href={`/repos/${repoId}/compare?snapshot=${latestSnap.id}`}
+              href={`/repos/${repoId}/scenarios`}
               className="rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-sm text-slate-200 hover:border-slate-500"
             >
-              Compare Package Versions
+              Compare Scenarios ({scenarios.length})
             </Link>
-          </div>
-        )}
+          )}
+        </div>
       </div>
+
+      {scenarioError && (
+        <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-300">
+          {scenarioError}
+        </div>
+      )}
 
       {latestSnap && (
         <form
@@ -122,9 +148,10 @@ export default function RepoOverviewPage() {
           />
           <button
             type="submit"
-            className="rounded-lg bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-sky-400"
+            disabled={creatingScenario}
+            className="rounded-lg bg-sky-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-50"
           >
-            Evaluate Static Risk & Create Scenario
+            {creatingScenario ? "Evaluating..." : "Evaluate Static Risk & Create Scenario"}
           </button>
         </form>
       )}

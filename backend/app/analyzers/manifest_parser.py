@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import configparser
 import hashlib
 import re
 import tomllib
@@ -48,6 +49,7 @@ class LockedPackage:
     dependencies: tuple[LockedDependency, ...] = ()
     requires_python: str = ""
     source: str = "lockfile"
+    resolution_markers: tuple[str, ...] = ()
 
 
 @dataclass
@@ -511,13 +513,28 @@ def parse_uv_lock(
                     continue
                 dependency, warning = _locked_dependency(
                     str(raw["name"]),
-                    {"version": str(raw.get("specifier", "")), "marker": raw.get("marker")},
+                    {
+                        "version": str(raw.get("specifier") or raw.get("version") or ""),
+                        "marker": raw.get("marker"),
+                    },
                     rel_path,
                 )
                 if dependency is not None:
                     dependencies.append(dependency)
                 if warning:
                     warnings.append(warning)
+
+        raw_resolution_markers = package.get("resolution-markers", ())
+        if isinstance(raw_resolution_markers, str):
+            resolution_markers = (raw_resolution_markers,)
+        elif isinstance(raw_resolution_markers, list):
+            resolution_markers = tuple(
+                str(marker)
+                for marker in raw_resolution_markers
+                if isinstance(marker, str) and marker.strip()
+            )
+        else:
+            resolution_markers = ()
 
         packages.append(
             LockedPackage(
@@ -526,9 +543,44 @@ def parse_uv_lock(
                 dependencies=tuple(dependencies),
                 requires_python=str(metadata.get("requires-python", "")),
                 source="uv.lock",
+                resolution_markers=resolution_markers,
             )
         )
     return packages, hashes, warnings
+
+
+def _find_case_insensitive_files(repo_root: Path, names: set[str]) -> list[tuple[str, Path]]:
+    matches: list[tuple[str, Path]] = []
+    if not repo_root.is_dir():
+        return matches
+    canonical_names = {name.lower(): name for name in names}
+    for path in repo_root.iterdir():
+        if not path.is_file():
+            continue
+        canonical = canonical_names.get(path.name.lower())
+        if canonical:
+            matches.append((canonical, path))
+    return sorted(matches)
+
+
+def _setup_cfg_has_dependencies(file_path: Path) -> bool:
+    try:
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(file_path, encoding="utf-8")
+    except (configparser.Error, OSError, UnicodeDecodeError):
+        return True
+
+    dependency_keys = {"install_requires", "setup_requires", "tests_require", "dependency_links"}
+    if parser.has_section("options"):
+        if any(
+            parser.has_option("options", key) and parser.get("options", key).strip()
+            for key in dependency_keys
+        ):
+            return True
+    if parser.has_section("options.extras_require"):
+        if any(value.strip() for key, value in parser.items("options.extras_require")):
+            return True
+    return False
 
 
 def parse_repository_manifests(repo_root: Path) -> ManifestParseResult:
@@ -578,14 +630,16 @@ def parse_repository_manifests(repo_root: Path) -> ManifestParseResult:
         "pipfile",
         "pipfile.lock",
         "setup.py",
-        "setup.cfg",
         "environment.yml",
         "environment.yaml",
     }
-    for name in sorted(unsupported_names):
-        path = repo_root / name
-        if path.is_file():
-            result.unsupported_manifests.append(name)
+    for name, _path in _find_case_insensitive_files(repo_root, unsupported_names):
+        result.unsupported_manifests.append(name)
+
+    setup_cfg_matches = _find_case_insensitive_files(repo_root, {"setup.cfg"})
+    for _name, setup_cfg in setup_cfg_matches:
+        if _setup_cfg_has_dependencies(setup_cfg):
+            result.unsupported_manifests.append("setup.cfg")
     if not result.manifest_hashes and not result.unsupported_manifests:
         result.unsupported_manifests.append("No supported Python dependency manifest found")
 

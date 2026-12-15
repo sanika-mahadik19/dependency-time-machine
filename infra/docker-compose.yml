@@ -37,14 +37,17 @@ services:
     build:
       context: ../backend
       dockerfile: Dockerfile
-    command: sh -c 'uvicorn app.main:app --host "$${API_HOST:-0.0.0.0}" --port "$${API_PORT:-8000}" --reload'
+    command: sh -c 'alembic upgrade head && uvicorn app.main:app --host "$${API_HOST:-0.0.0.0}" --port "$${API_PORT:-8000}"'
     env_file:
-      - ../.env
+      - path: ../.env
+        required: false
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dtm}:${POSTGRES_PASSWORD:-dtm_dev_password}@postgres:5432/${POSTGRES_DB:-dtm}
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
+      REPO_STORAGE_ROOT: /app/data/repos
+      SANDBOX_WORKTREE_ROOT: /app/data/worktrees
     ports:
       - "8000:8000"
     depends_on:
@@ -52,8 +55,16 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/v1/healthz', timeout=2)\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     networks:
       - dtm_control
+    volumes:
+      - dtm_repo_data:/app/data/repos
+      - dtm_worktree_data:/app/data/worktrees
 
   worker:
     build:
@@ -61,12 +72,16 @@ services:
       dockerfile: Dockerfile
     command: celery -A app.workers.celery_app:celery_app worker --loglevel=info
     env_file:
-      - ../.env
+      - path: ../.env
+        required: false
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-dtm}:${POSTGRES_PASSWORD:-dtm_dev_password}@postgres:5432/${POSTGRES_DB:-dtm}
       REDIS_URL: redis://redis:6379/0
       CELERY_BROKER_URL: redis://redis:6379/0
       CELERY_RESULT_BACKEND: redis://redis:6379/1
+      REPO_STORAGE_ROOT: /app/data/repos
+      SANDBOX_WORKTREE_ROOT: /app/data/worktrees
+      SANDBOX_EGRESS_PROXY_URL: http://egress-proxy:8888
     depends_on:
       postgres:
         condition: service_healthy
@@ -74,6 +89,20 @@ services:
         condition: service_healthy
     networks:
       - dtm_control
+    volumes:
+      - dtm_repo_data:/app/data/repos
+      - dtm_worktree_data:/app/data/worktrees
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  egress-proxy:
+    build:
+      context: ../sandbox/proxy
+      dockerfile: Dockerfile.egress-proxy
+    networks:
+      dtm_control:
+      dtm_egress_internal:
+        aliases:
+          - egress-proxy
 
   frontend:
     build:
@@ -85,13 +114,16 @@ services:
     ports:
       - "3000:3000"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     networks:
       - dtm_control
 
 volumes:
   dtm_pgdata:
   dtm_redisdata:
+  dtm_repo_data:
+  dtm_worktree_data:
 
 networks:
   dtm_control:
@@ -99,3 +131,4 @@ networks:
   dtm_egress_internal:
     driver: bridge
     internal: true
+    name: dtm_egress_internal

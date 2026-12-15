@@ -6,9 +6,15 @@ shift || true
 
 case "$MODE" in
   install)
+    if [[ ! -f /out/target-requirements.txt && ! -f /workspace/requirements.txt && ! -f /workspace/pyproject.toml ]]; then
+      echo "No supported Python dependency manifest found in /workspace" >&2
+      exit 64
+    fi
     python -m venv /opt/target-venv
     /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary pytest pytest-cov coverage pipdeptree
-    if [[ -f /out/target-requirements.txt ]]; then
+    if [[ -f /out/target-requirements.txt && -f /workspace/pyproject.toml && ! -f /workspace/requirements.txt ]]; then
+      /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary /workspace -r /out/target-requirements.txt > /out/install.stdout.log 2> /out/install.stderr.log
+    elif [[ -f /out/target-requirements.txt ]]; then
       /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary -r /out/target-requirements.txt > /out/install.stdout.log 2> /out/install.stderr.log
     elif [[ -f /workspace/requirements.txt ]]; then
       /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary -r /workspace/requirements.txt > /out/install.stdout.log 2> /out/install.stderr.log
@@ -19,7 +25,27 @@ case "$MODE" in
     /opt/target-venv/bin/pipdeptree --json-tree > /out/pipdeptree.json || true
     ;;
   test)
-    /opt/target-venv/bin/python -m pytest --collect-only -q -o cache_dir=/tmp/pytest_cache > /out/collected.txt 2>/dev/null || true
+    export COVERAGE_FILE=/tmp/.coverage
+    export PYTHONPYCACHEPREFIX=/tmp/pycache
+    COLLECTION_ARGS=()
+    for ARG in "$@"; do
+      case "$ARG" in
+        --quiet|--verbose)
+          ;;
+        -*)
+          if [[ "$ARG" =~ ^-q+$ || "$ARG" =~ ^-v+$ ]]; then
+            continue
+          fi
+          COLLECTION_ARGS+=("$ARG")
+          ;;
+        *)
+          COLLECTION_ARGS+=("$ARG")
+          ;;
+      esac
+    done
+    /opt/target-venv/bin/python -m pytest --collect-only -q \
+      -o addopts= -o cache_dir=/tmp/pytest_cache "${COLLECTION_ARGS[@]}" \
+      > /out/collected.txt 2>/dev/null || true
     set +e
     PYTHONPATH=/workspace /opt/target-venv/bin/python -m pytest \
       --junitxml=/out/junit.xml \

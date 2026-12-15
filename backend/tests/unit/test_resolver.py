@@ -284,6 +284,9 @@ def test_online_resolver_backtracks_to_a_compatible_transitive_solution(
     assert result.packages["alpha"].version == "1.0"
     assert result.packages["shared"].version == "2.0"
     assert {edge[1] for edge in result.edges} == {"alpha", "beta", "shared"}
+    assert result.conflicts == []
+    assert result.unresolved_packages == []
+    assert result.failure_reasons == []
 
 
 def test_online_resolver_merges_duplicate_edges_for_requested_extras(
@@ -505,6 +508,39 @@ def test_malformed_requires_dist_metadata_never_reports_success(monkeypatch) -> 
     assert result.success is False
     assert result.unresolved_packages == ["root"]
     assert any("invalid requires_dist" in reason for reason in result.failure_reasons)
+
+
+def test_offline_uv_resolution_selects_marker_appropriate_package_version() -> None:
+    packages = [
+        LockedPackage(
+            name="shared",
+            version="1.0",
+            resolution_markers=("python_full_version < '3.13'",),
+        ),
+        LockedPackage(
+            name="shared",
+            version="2.0",
+            resolution_markers=("python_full_version >= '3.13'",),
+        ),
+    ]
+
+    py312 = resolve_requirements(
+        [ParsedRequirement(name="shared", specifier="")],
+        allow_network=False,
+        python_version="3.12",
+        locked_packages=packages,
+    )
+    py313 = resolve_requirements(
+        [ParsedRequirement(name="shared", specifier="")],
+        allow_network=False,
+        python_version="3.13",
+        locked_packages=packages,
+    )
+
+    assert py312.success is True
+    assert py312.packages["shared"].version == "1.0"
+    assert py313.success is True
+    assert py313.packages["shared"].version == "2.0"
 
 
 def test_offline_lockfile_resolution_uses_locked_parent_child_edges(monkeypatch) -> None:

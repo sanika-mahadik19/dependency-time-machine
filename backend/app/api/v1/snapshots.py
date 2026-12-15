@@ -296,7 +296,9 @@ def compare_package_versions(
         current_version=node.resolved_version,
         available_versions=pypi_info.get("available_versions", []),
         latest_version=latest,
+        metadata_error=pypi_info.get("error"),
         api_changes=api_change_items,
+        api_usages=[ApiUsageDTO.model_validate(u) for u in usages],
         osv_advisories=[
             VulnerabilityDTO(
                 id=v.id,

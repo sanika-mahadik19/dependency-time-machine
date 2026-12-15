@@ -2,14 +2,15 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.config import get_settings
 from app.db.session import get_db
 from app.models.analysis import Finding
-from app.models.governance import Approval, Job
+from app.models.governance import Approval, AuditLog, Job
 from app.models.repository import EvidenceType, Repository, Severity
 from app.models.simulation import Recommendation, TestRun, UpgradeScenario
 from app.sandbox_runner.junit_parser import diff_test_suites
@@ -35,8 +36,33 @@ router = APIRouter()
 class ApprovalCreateRequest(BaseModel):
     action: str = Field(pattern="^(create_branch|push_commit|publish_pr_comment|update_pr)$")
     target_ref: str = Field(min_length=1, max_length=255)
-    approved_by: str = Field(min_length=1, max_length=255)
     confirm_payload_hash: str = Field(min_length=64, max_length=64)
+    reviewer_comment: str = Field(default="", max_length=2000)
+
+
+class ApprovalDecisionRequest(BaseModel):
+    reviewer_comment: str = Field(default="", max_length=2000)
+
+
+def _reviewer_identity(
+    x_dtm_reviewer: str | None = Header(default=None),
+) -> str:
+    settings = get_settings()
+    actor = (x_dtm_reviewer or "").strip()
+    allowlist = {value.strip() for value in settings.approval_reviewer_allowlist if value.strip()}
+    if not actor:
+        if settings.app_env == "production":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="A reviewer identity header is required.",
+            )
+        actor = "local-reviewer"
+    if allowlist and actor not in allowlist:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Reviewer identity is not authorized.",
+        )
+    return actor
 
 
 @router.post(
@@ -138,18 +164,27 @@ def run_scenario(
     db.add(job)
     db.commit()
     db.refresh(job)
-    if is_broker_reachable():
-        try:
-            async_res = run_simulation_task.delay(
-                str(job.id),
-                str(sc.id),
-                payload.run_baseline,
-                payload.enable_llm_investigation,
-            )
-            job.celery_task_id = async_res.id
-            db.commit()
-        except Exception:
-            pass
+    if not is_broker_reachable():
+        job.status = "failed"
+        job.current_step = "dispatch_failed"
+        job.error_message = "Celery broker is unavailable; simulation was not queued."
+        db.commit()
+        return JobAcceptedResponse(job_id=job.id, status="failed", poll_url=f"/api/v1/jobs/{job.id}")
+    try:
+        async_res = run_simulation_task.delay(
+            str(job.id),
+            str(sc.id),
+            payload.run_baseline,
+            payload.enable_llm_investigation,
+        )
+        job.celery_task_id = async_res.id
+        db.commit()
+    except Exception:
+        job.status = "failed"
+        job.current_step = "dispatch_failed"
+        job.error_message = "Simulation task could not be enqueued."
+        db.commit()
+        return JobAcceptedResponse(job_id=job.id, status="failed", poll_url=f"/api/v1/jobs/{job.id}")
     return JobAcceptedResponse(job_id=job.id, status="queued", poll_url=f"/api/v1/jobs/{job.id}")
 
 
@@ -254,6 +289,7 @@ def export_scenario_report(
 def create_scenario_approval(
     scenario_id: UUID,
     payload: ApprovalCreateRequest,
+    reviewer: str = Depends(_reviewer_identity),
     db: Session = Depends(get_db),
 ) -> dict:
     sc = db.get(UpgradeScenario, scenario_id)
@@ -265,9 +301,11 @@ def create_scenario_approval(
         scenario=sc,
         action=payload.action,
         target_ref=payload.target_ref,
-        approved_by=payload.approved_by,
+        approved_by=reviewer,
         payload_preview=report["markdown"],
         confirm_payload_hash=payload.confirm_payload_hash,
+        approval_status="approved",
+        reviewer_comment=payload.reviewer_comment,
     )
     return {
         "id": str(approval.id),
@@ -276,6 +314,8 @@ def create_scenario_approval(
         "target_ref": approval.target_ref,
         "payload_hash": approval.payload_hash,
         "approved_by": approval.approved_by,
+        "status": approval.status,
+        "reviewer_comment": approval.reviewer_comment,
         "approved_at": approval.approved_at.isoformat(),
     }
 
@@ -294,8 +334,79 @@ def list_scenario_approvals(scenario_id: UUID, db: Session = Depends(get_db)) ->
             "target_ref": a.target_ref,
             "payload_hash": a.payload_hash,
             "approved_by": a.approved_by,
+            "status": a.status,
+            "reviewer_comment": a.reviewer_comment,
             "approved_at": a.approved_at.isoformat(),
             "executed_at": a.executed_at.isoformat() if a.executed_at else None,
         }
         for a in rows
+    ]
+
+
+@router.post("/scenarios/{scenario_id}/approvals/reject", status_code=status.HTTP_201_CREATED)
+def reject_scenario_approval(
+    scenario_id: UUID,
+    payload: ApprovalDecisionRequest,
+    reviewer: str = Depends(_reviewer_identity),
+    db: Session = Depends(get_db),
+) -> dict:
+    sc = db.get(UpgradeScenario, scenario_id)
+    if sc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scenario not found")
+    approval = Approval(
+        scenario_id=sc.id,
+        action="reject",
+        target_ref=f"scenario:{sc.id}",
+        payload_hash="",
+        payload_preview="",
+        approved_by=reviewer,
+        status="rejected",
+        reviewer_comment=payload.reviewer_comment,
+    )
+    db.add(approval)
+    db.flush()
+    db.add(
+        AuditLog(
+            actor=reviewer,
+            event_type="approval.rejected",
+            approval_id=approval.id,
+            event_metadata={"scenario_id": str(sc.id), "comment": payload.reviewer_comment},
+        )
+    )
+    db.commit()
+    db.refresh(approval)
+    return {
+        "id": str(approval.id),
+        "scenario_id": str(approval.scenario_id),
+        "status": approval.status,
+        "reviewer_comment": approval.reviewer_comment,
+        "approved_by": approval.approved_by,
+        "approved_at": approval.approved_at.isoformat(),
+    }
+
+
+@router.get("/scenarios/{scenario_id}/audit")
+def list_scenario_audit(scenario_id: UUID, db: Session = Depends(get_db)) -> list[dict]:
+    sc = db.get(UpgradeScenario, scenario_id)
+    if sc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scenario not found")
+    approval_ids = db.scalars(
+        select(Approval.id).where(Approval.scenario_id == scenario_id)
+    ).all()
+    if not approval_ids:
+        return []
+    rows = db.scalars(
+        select(AuditLog)
+        .where(AuditLog.approval_id.in_(approval_ids))
+        .order_by(AuditLog.created_at.desc())
+    ).all()
+    return [
+        {
+            "id": str(row.id),
+            "actor": row.actor,
+            "event_type": row.event_type,
+            "event_metadata": row.event_metadata,
+            "created_at": row.created_at.isoformat(),
+        }
+        for row in rows
     ]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 from collections.abc import Iterator
@@ -17,11 +18,20 @@ def temporary_worktree(
 ) -> Iterator[Path]:
     """Create an isolated working directory or Git worktree and clean it up unconditionally."""
     settings = get_settings()
-    settings.sandbox_worktree_root.mkdir(parents=True, exist_ok=True)
-    wt_dir = (settings.sandbox_worktree_root / run_id).resolve()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", run_id):
+        raise ValueError("Invalid sandbox run identifier.")
 
+    root = settings.sandbox_worktree_root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    wt_dir = (root / run_id).resolve()
+    try:
+        wt_dir.relative_to(root)
+    except ValueError as exc:
+        raise ValueError("Worktree path escapes the sandbox worktree root.") from exc
+    if wt_dir == root:
+        raise ValueError("Worktree path must be a child of the sandbox worktree root.")
     if wt_dir.exists():
-        shutil.rmtree(wt_dir, ignore_errors=True)
+        raise FileExistsError("A worktree with this run identifier already exists.")
 
     used_git_worktree = False
     if (repo_workspace / ".git").exists():
@@ -36,6 +46,9 @@ def temporary_worktree(
             used_git_worktree = True
 
     if not used_git_worktree:
+        for path in repo_workspace.rglob("*"):
+            if path.is_symlink():
+                raise ValueError("Repository contains a symlink; refusing unsafe fallback copy.")
         shutil.copytree(
             repo_workspace,
             wt_dir,

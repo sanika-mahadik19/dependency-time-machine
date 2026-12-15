@@ -6,7 +6,7 @@ from uuid import UUID
 from sqlalchemy import select
 
 from app.models.governance import Job
-from app.models.repository import Repository
+from app.models.repository import Repository, ScenarioStatus
 from app.models.simulation import UpgradeScenario
 from app.workers.celery_app import celery_app
 
@@ -118,9 +118,12 @@ def run_simulation_task(
         except Exception as exc:
             db.rollback()
             job = db.scalar(select(Job).where(Job.id == job_id))
+            sc = db.scalar(select(UpgradeScenario).where(UpgradeScenario.id == scenario_id))
+            if sc:
+                sc.status = ScenarioStatus.FAILED
             if job:
                 job.status = "failed"
                 job.error_message = str(exc)[:1000]
                 job.finished_at = datetime.now(UTC)
-                db.commit()
+            db.commit()
             raise

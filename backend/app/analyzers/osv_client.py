@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import time
+from collections import OrderedDict
+from threading import Lock
 from typing import Any
 
 import httpx
@@ -13,6 +16,12 @@ logger = logging.getLogger(__name__)
 
 OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL = "https://api.osv.dev/v1/vulns"
+OSV_CACHE_TTL_SECONDS = 300.0
+OSV_CACHE_MAX_ENTRIES = 512
+OSV_MAX_ATTEMPTS = 3
+_cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
+_cache_lock = Lock()
+last_query_status = "not_checked"
 
 
 def _map_severity(vuln_payload: dict[str, Any]) -> tuple[Severity, float | None]:
@@ -108,14 +117,26 @@ def query_osv_batch(
         for name, ver in packages
     ]
 
-    try:
-        resp = httpx.post(OSV_BATCH_URL, json={"queries": queries}, timeout=timeout)
-        if resp.status_code != 200:
-            logger.warning("OSV batch API returned HTTP %s", resp.status_code)
-            return results
-        batch_data = resp.json().get("results", [])
-    except Exception as exc:
-        logger.warning("OSV batch query failed (offline or rate limited): %s", exc)
+    global last_query_status
+    batch_data: list[dict[str, Any]] | None = None
+    last_error = "OSV request failed"
+    for attempt in range(OSV_MAX_ATTEMPTS):
+        try:
+            resp = httpx.post(OSV_BATCH_URL, json={"queries": queries}, timeout=timeout)
+            if resp.status_code == 200:
+                batch_data = resp.json().get("results", [])
+                last_query_status = "available"
+                break
+            last_error = f"OSV returned HTTP {resp.status_code}"
+        except Exception as exc:
+            last_error = f"OSV request failed ({type(exc).__name__})"
+            logger.warning("OSV batch query attempt %s failed: %s", attempt + 1, exc)
+        if attempt + 1 < OSV_MAX_ATTEMPTS:
+            time.sleep(0.1 * (2**attempt))
+
+    if batch_data is None:
+        last_query_status = "unavailable"
+        logger.warning("%s", last_error)
         return results
 
     for (pkg_name, _), entry in zip(packages, batch_data, strict=False):
@@ -149,10 +170,39 @@ def query_osv_batch(
 
 
 def _fetch_osv_detail(vuln_id: str, *, timeout: float = 10.0) -> dict[str, Any] | None:
-    try:
-        resp = httpx.get(f"{OSV_VULN_URL}/{vuln_id}", timeout=timeout)
-        if resp.status_code == 200:
-            return resp.json()
-    except Exception as exc:
-        logger.warning("Failed fetching OSV detail %s: %s", vuln_id, exc)
+    now = time.monotonic()
+    cache_key = f"detail:{vuln_id}"
+    with _cache_lock:
+        cached = _cache.get(cache_key)
+        if cached and cached[0] > now:
+            _cache.move_to_end(cache_key)
+            return cached[1]
+        if cached:
+            del _cache[cache_key]
+
+    for attempt in range(OSV_MAX_ATTEMPTS):
+        try:
+            resp = httpx.get(f"{OSV_VULN_URL}/{vuln_id}", timeout=timeout)
+            if resp.status_code == 200:
+                payload = resp.json()
+                if isinstance(payload, dict):
+                    with _cache_lock:
+                        _cache[cache_key] = (
+                            time.monotonic() + OSV_CACHE_TTL_SECONDS,
+                            payload,
+                        )
+                        _cache.move_to_end(cache_key)
+                        while len(_cache) > OSV_CACHE_MAX_ENTRIES:
+                            _cache.popitem(last=False)
+                    return payload
+                return None
+        except Exception as exc:
+            logger.warning(
+                "Failed fetching OSV detail %s (attempt %s): %s",
+                vuln_id,
+                attempt + 1,
+                exc,
+            )
+        if attempt + 1 < OSV_MAX_ATTEMPTS:
+            time.sleep(0.1 * (2**attempt))
     return None
