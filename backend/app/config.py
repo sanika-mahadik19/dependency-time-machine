@@ -41,10 +41,18 @@ class Settings(BaseSettings):
     sandbox_egress_proxy_url: str = "http://egress-proxy:8888"
 
     llm_provider: str = "none"
-    llm_model: str = "gemini-2.5-flash"
-    llm_api_key: str = ""
-    openai_api_key: str = ""
+    llm_model: str = "gpt-4o-mini"
+    llm_api_key: str = Field(default="", repr=False)
+    openai_api_key: str = Field(default="", repr=False)
+    openai_chat_model: str = "gpt-4o-mini"
+    groq_api_key: str = Field(default="", repr=False)
+    groq_chat_model: str = "llama-3.3-70b-versatile"
+    hf_token: str = Field(default="", repr=False)
+    hf_chat_model: str = "meta-llama/Llama-3.1-8B-Instruct"
     llm_timeout_seconds: int = 30
+    chatbot_rate_limit_per_minute: int = 20
+    chatbot_context_window_messages: int = 16
+    chatbot_max_tool_rounds: int = 5
 
     github_app_id: str = ""
     github_webhook_secret: str = ""
@@ -59,8 +67,6 @@ class Settings(BaseSettings):
     cookie_samesite: Literal["lax", "strict", "none"] = "lax"
 
     def model_post_init(self, __context: object) -> None:
-        if not self.llm_api_key and self.openai_api_key:
-            self.llm_api_key = self.openai_api_key
         project_root = Path(__file__).resolve().parents[2]
         for field_name in ("repo_storage_root", "sandbox_worktree_root"):
             path = getattr(self, field_name)

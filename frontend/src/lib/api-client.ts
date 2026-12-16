@@ -1,6 +1,9 @@
 import type {
   ApprovalDTO,
   AuditLogDTO,
+  ChatConversationDetail,
+  ChatConversationSummary,
+  ChatMessageDTO,
   DashboardSummary,
   FindingDTO,
   GeneratedReportRecord,
@@ -208,8 +211,7 @@ export const dtmApi = {
     apiFetch<ScenarioDependencyDiffResponse>(`/scenarios/${scenarioId}/diff`),
   comparePackageVersions: (snapshotId: string, pkg: string, targetVersion?: string) =>
     apiFetch<PackageVersionComparison>(
-      `/snapshots/${snapshotId}/packages/${encodeURIComponent(pkg)}/versions${
-        targetVersion ? `?target_version=${encodeURIComponent(targetVersion)}` : ""
+      `/snapshots/${snapshotId}/packages/${encodeURIComponent(pkg)}/versions${targetVersion ? `?target_version=${encodeURIComponent(targetVersion)}` : ""
       }`
     ),
 
@@ -295,4 +297,68 @@ export const dtmApi = {
     }),
   listScenarioAudit: (scenarioId: string) =>
     apiFetch<AuditLogDTO[]>(`/scenarios/${scenarioId}/audit`),
+
+  // Dependency Intelligence Assistant (Chatbot)
+  getChatSuggestions: (repositoryId?: string) =>
+    apiFetch<{ suggestions: string[] }>(
+      `/chat/suggestions${repositoryId ? `?repository_id=${encodeURIComponent(repositoryId)}` : ""}`
+    ),
+  listChatConversations: () => apiFetch<ChatConversationSummary[]>("/chat/conversations"),
+  createChatConversation: (payload: {
+    repository_id?: string | null;
+    title?: string;
+    beginner_mode?: boolean;
+  }) =>
+    apiFetch<ChatConversationDetail>("/chat/conversations", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  getChatConversation: (conversationId: string) =>
+    apiFetch<ChatConversationDetail>(`/chat/conversations/${conversationId}`),
+  updateChatConversation: (
+    conversationId: string,
+    payload: {
+      title?: string;
+      repository_id?: string | null;
+      clear_repository?: boolean;
+      beginner_mode?: boolean;
+    }
+  ) =>
+    apiFetch<ChatConversationSummary>(`/chat/conversations/${conversationId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  deleteChatConversation: (conversationId: string) =>
+    apiFetch<void>(`/chat/conversations/${conversationId}`, { method: "DELETE" }),
+  sendChatMessage: (
+    conversationId: string,
+    payload: { content: string; repository_id?: string | null; beginner_mode?: boolean }
+  ) =>
+    apiFetch<ChatMessageDTO>(`/chat/conversations/${conversationId}/messages`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  submitChatFeedback: (messageId: string, feedback: "helpful" | "not_helpful") =>
+    apiFetch<ChatMessageDTO>(`/chat/messages/${messageId}/feedback`, {
+      method: "POST",
+      body: JSON.stringify({ feedback }),
+    }),
+  confirmChatAction: (payload: {
+    conversation_id: string;
+    message_id: string;
+    action_type: "create_scenario" | "generate_report";
+    params: Record<string, unknown>;
+  }) =>
+    apiFetch<{
+      status: string;
+      action_type: string;
+      url: string;
+      download_pdf_url?: string;
+      title?: string;
+      scenario_id?: string;
+      report_id?: string;
+    }>("/chat/actions/confirm", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

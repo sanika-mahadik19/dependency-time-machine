@@ -364,6 +364,51 @@ export interface ScenarioDependencyDiffResponse {
   }>;
 }
 
+export interface ChatProposedAction {
+  action_type: "create_scenario" | "generate_report";
+  title: string;
+  description: string;
+  params: Record<string, unknown>;
+  _consumed?: boolean;
+}
+
+export interface ChatMessageDTO {
+  id: string;
+  conversation_id: string;
+  repository_id: string | null;
+  role: "user" | "assistant" | "system";
+  content: string;
+  tool_calls_used: string[];
+  suggested_actions: ChatProposedAction[];
+  feedback: "helpful" | "not_helpful" | null;
+  provider_metadata: {
+    provider?: string;
+    model?: string;
+    fallback?: boolean;
+    reason?: string;
+    usage?: {
+      input_tokens?: number;
+      output_tokens?: number;
+      total_tokens?: number;
+    };
+  };
+  created_at: string;
+}
+
+export interface ChatConversationSummary {
+  id: string;
+  repository_id: string | null;
+  title: string;
+  beginner_mode: boolean;
+  created_at: string;
+  updated_at: string;
+  message_count: number;
+}
+
+export interface ChatConversationDetail extends ChatConversationSummary {
+  messages: ChatMessageDTO[];
+}
+
 export interface RiskReasonDTO {
   rule_id: string;
   signal_name: string;

@@ -168,7 +168,25 @@ From the backend directory, activate the virtual environment and run:
 python -m pytest -v
 ```
 
+To run only non-Docker tests when Docker is unavailable:
+
+```powershell
+python -m pytest -v tests/unit tests/contract tests/integration
+```
+
 The test configuration is defined in `backend/pyproject.toml`.
+
+## Authentication, Risk Reports & Dependency Intelligence Assistant
+
+- **Session Authentication & Ownership:** Register or sign in via `/register` or `/login` (`POST /api/v1/auth/register`, `POST /api/v1/auth/login`). Passwords are hashed server-side using salted `scrypt`, and sessions are stored as SHA-256 digests backed by `HttpOnly` cookies (`SESSION_COOKIE_NAME`, `SESSION_TTL_HOURS`, `COOKIE_SECURE`). All repositories, snapshots, scenarios, reports, approvals, and chatbot conversations are isolated per authenticated user.
+- **Database Migrations:** On startup via Docker Compose, the API executes `alembic upgrade head` through `0005_chat_tables`. Locally, run `alembic upgrade head` inside `backend/` before starting Uvicorn.
+- **Repository & Portfolio Risk Reports:** Generate persistent Repository or Portfolio Risk Reports from `/reports` (`POST /api/v1/reports/generate`) and download them as `.pdf`, `.md`, or `.json` (`GET /api/v1/reports/{id}/download`).
+- **Dependency Intelligence Assistant (Multi-Provider AI Chatbot Layer):** Configure `LLM_PROVIDER` in your local `.env` (never commit `.env`) as one of:
+  - `openai` — Official OpenAI Responses API (`OPENAI_API_KEY`, `OPENAI_CHAT_MODEL`, default `gpt-4o-mini`)
+  - `groq` — Groq Chat Completions API at `https://api.groq.com/openai/v1` (`GROQ_API_KEY`, `GROQ_CHAT_MODEL`, default `llama-3.3-70b-versatile`)
+  - `huggingface` — Hugging Face Inference Providers at `https://router.huggingface.co/v1` (`HF_TOKEN`, `HF_CHAT_MODEL`, default `meta-llama/Llama-3.1-8B-Instruct`)
+  - `none` — Strictly offline deterministic workspace mode (or automatic fallback when the configured provider credentials are absent or the upstream provider fails/times out/rate-limits/rejects tool calling).
+  Only the key for the selected `LLM_PROVIDER` is used (keys are never cross-sent between providers and never exposed to the frontend or API responses). All 9 allowlisted workspace tools (`list_repositories`, `get_repository_summary`, `get_vulnerabilities`, `get_dependencies`, `get_dependency_graph_impact`, `compare_snapshots`, `get_approval_statuses`, `propose_upgrade_scenario`, `propose_risk_report`) enforce user ownership and bounded tool-call rounds (`CHATBOT_MAX_TOOL_ROUNDS`), sanitize untrusted repository/OSV text and tool errors, require explicit confirmation (`POST /api/v1/chat/actions/confirm`) before creating scenarios or reports, and apply per-user rate limiting (`CHATBOT_RATE_LIMIT_PER_MINUTE`).
 
 ## Development Notes
 

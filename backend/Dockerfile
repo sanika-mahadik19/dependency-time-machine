@@ -10,7 +10,8 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY pyproject.toml ./
-RUN pip --default-timeout=180 --retries=10 install --no-cache-dir -e .
+RUN --mount=type=cache,target=/root/.cache/pip \
+    pip --default-timeout=300 --retries=15 install -e .
 
 COPY app ./app
 COPY alembic.ini ./

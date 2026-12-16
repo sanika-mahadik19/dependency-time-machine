@@ -22,6 +22,7 @@ import {
   User as UserIcon,
   X,
 } from "lucide-react";
+import { ChatbotWidget } from "@/components/chatbot-widget";
 import { useAuth, useTheme } from "@/components/providers";
 
 const NAV_ITEMS = [
@@ -238,6 +239,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           <div className="dtm-themed-surface">{children}</div>
         </main>
       </div>
+      <ChatbotWidget />
     </div>
   );
 }
