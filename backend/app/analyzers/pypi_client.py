@@ -130,3 +130,17 @@ def _sort_versions_desc(versions: list[str]) -> list[str]:
             continue
     parsed.sort(key=lambda item: item[0], reverse=True)
     return [raw for _, raw in parsed]
+
+
+def compute_outdated_status(
+    resolved_version: str | None,
+    pypi_metadata: dict[str, Any] | None,
+) -> tuple[str | None, bool]:
+    """Return `(latest_version, is_outdated)` by safely comparing PEP 440 versions."""
+    latest = (pypi_metadata or {}).get("latest_version")
+    if not latest or not resolved_version:
+        return (str(latest) if latest else None, False)
+    try:
+        return (str(latest), Version(str(latest)) > Version(str(resolved_version)))
+    except InvalidVersion:
+        return (str(latest), False)

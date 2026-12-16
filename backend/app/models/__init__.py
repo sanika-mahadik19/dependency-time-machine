@@ -1,4 +1,5 @@
 from app.models.analysis import ApiChange, ApiUsage, Finding, VulnerabilityRecord
+from app.models.auth import User, UserSession
 from app.models.governance import Approval, AuditLog, EvalCase, Job
 from app.models.graph import DependencyEdge, PackageNode
 from app.models.repository import (
@@ -30,5 +31,7 @@ __all__ = [
     "Snapshot",
     "TestRun",
     "UpgradeScenario",
+    "User",
+    "UserSession",
     "VulnerabilityRecord",
 ]

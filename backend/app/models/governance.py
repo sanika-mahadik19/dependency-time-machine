@@ -44,6 +44,11 @@ class Approval(UUIDPrimaryKeyMixin, Base):
     payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     payload_preview: Mapped[str] = mapped_column(Text, nullable=False)
     approved_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    reviewer_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     status: Mapped[str] = mapped_column(String(32), default="approved", nullable=False)
     reviewer_comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
     approved_at: Mapped[datetime] = mapped_column(

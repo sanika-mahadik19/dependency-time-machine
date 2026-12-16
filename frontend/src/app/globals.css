@@ -2,7 +2,30 @@
 @tailwind components;
 @tailwind utilities;
 
+:root {
+  --bg-surface: 248 250 252;
+  --bg-card: 255 255 255;
+  --bg-panel: 241 245 249;
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --border-subtle: #e2e8f0;
+}
+
+html.dark {
+  --bg-surface: 8 12 20;
+  --bg-card: 15 23 42;
+  --bg-panel: 2 6 23;
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --border-subtle: #1e293b;
+}
+
 body {
-  background-color: #090d16;
-  color: #e2e8f0;
+  background-color: rgb(var(--bg-surface));
+  color: var(--text-primary);
+}
+
+/* Ensure readable contrast in light mode across legacy dark utility cards when toggled */
+html:not(.dark) .dtm-themed-surface {
+  color: #0f172a;
 }

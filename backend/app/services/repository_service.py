@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import uuid
 import zipfile
 from collections.abc import Callable
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from urllib.parse import urlsplit
@@ -34,6 +37,44 @@ logger = logging.getLogger(__name__)
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_ARCHIVE_ENTRIES = 10_000
 
+@contextmanager
+def _git_auth_environment():
+    """Provide temporary GitHub authentication without exposing the token in the URL."""
+    token = get_settings().github_token.strip()
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+
+    if not token:
+        yield env
+        return
+
+    with tempfile.TemporaryDirectory(prefix="dtm-git-auth-") as temp_dir:
+        helper_path = Path(temp_dir) / (
+            "git-askpass.cmd" if os.name == "nt" else "git-askpass"
+        )
+
+        if os.name == "nt":
+            helper_path.write_text(
+                "@echo off\r\n"
+                'echo %1 | findstr /I "Username" >nul && (echo x-access-token) || (echo %GITHUB_TOKEN%)\r\n',
+                encoding="utf-8",
+            )
+        else:
+            helper_path.write_text(
+                "#!/bin/sh\n"
+                'case "$1" in\n'
+                '  *Username*) printf "%s\\n" "x-access-token" ;;\n'
+                '  *Password*) printf "%s\\n" "$GITHUB_TOKEN" ;;\n'
+                '  *) exit 1 ;;\n'
+                "esac\n",
+                encoding="utf-8",
+            )
+            helper_path.chmod(0o700)
+
+        env["GITHUB_TOKEN"] = token
+        env["GIT_ASKPASS"] = str(helper_path)
+
+        yield env
 
 def safe_delete_repository_storage(storage_path: str | Path) -> None:
     """Delete a repository directory only when it is canonically inside the configured root."""
@@ -122,7 +163,10 @@ def validate_repository_source(source_type: str, source_uri: str) -> str:
         path_match = re.fullmatch(r"/([^/]+)/([^/]+?)(?:\.git)?", parsed.path)
         owner, repository = path_match.groups() if path_match else ("", "")
         valid_owner = re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", owner)
-        valid_repository = re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?", repository)
+        valid_repository = re.fullmatch(
+            r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?",
+            repository,
+        )
 
         if (
             parsed.scheme != "https"
@@ -247,6 +291,7 @@ def create_repository_record(
     source_uri: str,
     test_command: str = "pytest",
     python_version: str = "3.12",
+    owner_id: uuid.UUID | None = None,
 ) -> tuple[Repository, Job]:
     """Create Repository + queued Job row prior to async ingestion."""
     settings = get_settings()
@@ -256,6 +301,7 @@ def create_repository_record(
 
     repo = Repository(
         id=repo_id,
+        owner_id=owner_id,
         name=name,
         slug=_slugify(name),
         ecosystem="python",
@@ -280,63 +326,180 @@ def create_repository_record(
     return repo, job
 
 
-def _prepare_repo_checkout(repo: Repository, commit_sha: str | None = None) -> tuple[Path, str, str | None]:
-    """Ensure a clean checkout directory and return `(workdir, commit_sha, commit_message)`."""
+
+def _prepare_repo_checkout(
+    repo: Repository,
+    commit_sha: str | None = None,
+) -> tuple[Path, str, str | None]:
+    """Prepare a repository workspace and return its path, commit SHA, and message."""
     storage_root = Path(repo.storage_path)
+    storage_root.mkdir(parents=True, exist_ok=True)
     checkout_dir = storage_root / "workspace"
 
     if repo.source_type == "zip_upload":
-        if not checkout_dir.exists():
+        if not checkout_dir.exists() or not checkout_dir.is_dir():
             raise RuntimeError("Uploaded archive workspace missing.")
+
         sha = commit_sha or "upload-head"
         return checkout_dir, sha, "Uploaded repository archive"
 
     if repo.source_type == "local_path":
-        src = Path(repo.source_uri).resolve()
-        if not src.exists():
-            raise FileNotFoundError(f"Local repository path not found: {src}")
+        src = Path(repo.source_uri).expanduser().resolve()
+
+        if not src.exists() or not src.is_dir():
+            raise FileNotFoundError(
+                f"Local repository directory not found: {src}"
+            )
+
         if checkout_dir.exists():
-            shutil.rmtree(checkout_dir, ignore_errors=True)
+            shutil.rmtree(checkout_dir)
+
         shutil.copytree(
             src,
             checkout_dir,
-            ignore=shutil.ignore_patterns(".venv", "venv", "__pycache__", ".pytest_cache", "node_modules"),
+            ignore=shutil.ignore_patterns(
+                ".venv",
+                "venv",
+                "__pycache__",
+                ".pytest_cache",
+                "node_modules",
+            ),
         )
-    elif repo.source_type == "git_url":
-        if not (checkout_dir / ".git").exists():
-            subprocess.run(
-                ["git", "clone", "--depth", "20", repo.source_uri, str(checkout_dir)],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=120,
-            )
 
-    if (checkout_dir / ".git").exists():
+    elif repo.source_type == "git_url":
+        with _git_auth_environment() as git_env:
+            if not (checkout_dir / ".git").is_dir():
+                if checkout_dir.exists():
+                    shutil.rmtree(checkout_dir)
+
+                subprocess.run(
+                    [
+                        "git",
+                        "clone",
+                        "--depth",
+                        "20",
+                        repo.source_uri,
+                        str(checkout_dir),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    env=git_env,
+                )
+            else:
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(checkout_dir),
+                        "fetch",
+                        "--depth",
+                        "20",
+                        "origin",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    env=git_env,
+                )
+
+                if not commit_sha:
+                    subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(checkout_dir),
+                            "remote",
+                            "set-head",
+                            "origin",
+                            "--auto",
+                        ],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                        env=git_env,
+                    )
+
         if commit_sha:
             subprocess.run(
-                ["git", "-C", str(checkout_dir), "checkout", "--force", commit_sha],
+                [
+                    "git",
+                    "-C",
+                    str(checkout_dir),
+                    "checkout",
+                    "--force",
+                    commit_sha,
+                ],
                 check=True,
                 capture_output=True,
                 text=True,
                 timeout=30,
             )
+        elif repo.source_type == "git_url":
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(checkout_dir),
+                    "reset",
+                    "--hard",
+                    "origin/HEAD",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+    else:
+        raise ValueError(
+            f"Unsupported repository source type: {repo.source_type}"
+        )
+
+    if (checkout_dir / ".git").is_dir():
         sha_proc = subprocess.run(
-            ["git", "-C", str(checkout_dir), "rev-parse", "HEAD"],
+            [
+                "git",
+                "-C",
+                str(checkout_dir),
+                "rev-parse",
+                "HEAD",
+            ],
             check=True,
             capture_output=True,
             text=True,
+            timeout=30,
         )
+
         msg_proc = subprocess.run(
-            ["git", "-C", str(checkout_dir), "log", "-1", "--pretty=%s"],
-            check=False,
+            [
+                "git",
+                "-C",
+                str(checkout_dir),
+                "log",
+                "-1",
+                "--pretty=%s",
+            ],
+            check=True,
             capture_output=True,
             text=True,
+            timeout=30,
         )
-        return checkout_dir, sha_proc.stdout.strip(), msg_proc.stdout.strip()[:300]
 
-    return checkout_dir, commit_sha or "local-head", "Local directory snapshot"
+        return (
+            checkout_dir,
+            sha_proc.stdout.strip(),
+            msg_proc.stdout.strip()[:300],
+        )
 
+    return (
+        checkout_dir,
+        commit_sha or "local-head",
+        "Local directory snapshot",
+    )
 
 def ingest_snapshot_sync(
     db: Session,
@@ -365,6 +528,7 @@ def ingest_snapshot_sync(
     if progress_callback:
         progress_callback("manifests_parsed", 30)
         progress_callback("resolving_dependencies", 40)
+
     settings = get_settings()
     resolution = resolve_requirements(
         parsed.requirements,

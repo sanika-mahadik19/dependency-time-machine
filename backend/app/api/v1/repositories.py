@@ -10,9 +10,13 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.analyzers.pypi_client import compute_outdated_status
+from app.core.deps import get_current_user, require_repository_access
 from app.db.session import get_db
 from app.models.analysis import VulnerabilityRecord
-from app.models.governance import Job
+from app.models.auth import User
+from app.models.governance import Approval, Job
+from app.models.graph import PackageNode
 from app.models.repository import Repository, Snapshot
 from app.models.simulation import UpgradeScenario
 from app.schemas.common import JobAcceptedResponse, PaginatedResponse
@@ -64,10 +68,23 @@ def _dispatch_ingest(job: Job, repo: Repository, commits: list[str] | None = Non
 )
 def register_repository(
     payload: RepositoryCreateRequest,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RepositoryIngestAccepted:
     """Register a repository via local path or Git URL and enqueue initial ingestion."""
     source_uri = validate_repository_source(payload.source_type, payload.source_uri)
+    existing = db.scalar(
+        select(Repository).where(
+            Repository.owner_id == current_user.id,
+            Repository.source_type == payload.source_type,
+            Repository.source_uri == source_uri,
+        )
+    )
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Repository is already registered (id={existing.id}). Open it to create new snapshots.",
+        )
     repo, job = create_repository_record(
         db,
         name=payload.name,
@@ -75,6 +92,7 @@ def register_repository(
         source_uri=source_uri,
         test_command=payload.test_command,
         python_version=payload.python_version,
+        owner_id=current_user.id,
     )
     _dispatch_ingest(job, repo, payload.commits or None)
     db.commit()
@@ -100,6 +118,7 @@ async def upload_repository_zip(
         pattern=r"^\d+\.\d+(?:\.\d+)?$",
     ),
     archive: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RepositoryIngestAccepted:
     """Upload a zipped Python repository and enqueue ingestion."""
@@ -123,6 +142,7 @@ async def upload_repository_zip(
         source_uri=archive.filename or "upload.zip",
         test_command=test_command,
         python_version=python_version,
+        owner_id=current_user.id,
     )
     storage_dir = Path(repo.storage_path)
     zip_path = storage_dir / "upload.zip"
@@ -152,11 +172,17 @@ async def upload_repository_zip(
 def list_repositories(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[RepositorySummary]:
-    total = db.scalar(select(func.count()).select_from(Repository)) or 0
+    base_filter = True if current_user.role == "admin" else (Repository.owner_id == current_user.id)
+    total = db.scalar(select(func.count()).select_from(Repository).where(base_filter)) or 0
     rows = db.scalars(
-        select(Repository).order_by(Repository.created_at.desc()).limit(limit).offset(offset)
+        select(Repository)
+        .where(base_filter)
+        .order_by(Repository.created_at.desc())
+        .limit(limit)
+        .offset(offset)
     ).all()
     return PaginatedResponse(
         items=[RepositorySummary.model_validate(r) for r in rows],
@@ -167,51 +193,220 @@ def list_repositories(
 
 
 @router.get("/dashboard/summary")
-def get_dashboard_summary(db: Session = Depends(get_db)) -> dict:
-    """Return aggregate dashboard metrics from persisted repository data."""
-    repository_count = db.scalar(select(func.count()).select_from(Repository)) or 0
-    snapshot_count = db.scalar(select(func.count()).select_from(Snapshot)) or 0
-    pending_simulations = db.scalar(
-        select(func.count())
-        .select_from(UpgradeScenario)
-        .where(UpgradeScenario.status.in_(("pending", "resolving", "simulating")))
-    ) or 0
-    vulnerability_count = db.scalar(select(func.count()).select_from(VulnerabilityRecord)) or 0
-    failed_jobs = db.scalar(
-        select(func.count()).select_from(Job).where(Job.status == "failed")
-    ) or 0
-    recent_scenarios = db.scalars(
-        select(UpgradeScenario)
-        .order_by(UpgradeScenario.created_at.desc())
-        .limit(5)
+def get_dashboard_summary(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Return aggregate user-scoped dashboard metrics from persisted repository data."""
+    repo_stmt = select(Repository)
+    if current_user.role != "admin":
+        repo_stmt = repo_stmt.where(Repository.owner_id == current_user.id)
+    repos = db.scalars(repo_stmt.order_by(Repository.created_at.desc())).all()
+    repo_ids = [r.id for r in repos]
+    repo_names = {r.id: r.name for r in repos}
+
+    if not repo_ids:
+        return {
+            "repository_count": 0,
+            "snapshot_count": 0,
+            "total_dependencies": 0,
+            "vulnerable_dependencies": 0,
+            "critical_high_vulnerabilities": 0,
+            "outdated_dependencies": 0,
+            "pending_simulations": 0,
+            "successful_scenarios": 0,
+            "pending_approvals": 0,
+            "vulnerability_count": 0,
+            "failed_jobs": 0,
+            "risk_distribution": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0},
+            "recent_scenarios": [],
+            "recent_repositories": [],
+            "recent_alerts": [],
+            "dependency_trends": [],
+        }
+
+    snapshots = db.scalars(
+        select(Snapshot)
+        .where(Snapshot.repository_id.in_(repo_ids))
+        .order_by(Snapshot.created_at.desc())
     ).all()
+    snapshot_ids = [s.id for s in snapshots]
+    latest_snapshot_by_repo: dict[UUID, Snapshot] = {}
+    for snap in snapshots:
+        if snap.repository_id not in latest_snapshot_by_repo:
+            latest_snapshot_by_repo[snap.repository_id] = snap
+    latest_snap_ids = [s.id for s in latest_snapshot_by_repo.values()]
+
+    latest_nodes = (
+        db.scalars(select(PackageNode).where(PackageNode.snapshot_id.in_(latest_snap_ids))).all()
+        if latest_snap_ids
+        else []
+    )
+    latest_node_ids = [n.id for n in latest_nodes]
+    node_by_id = {n.id: n for n in latest_nodes}
+
+    vulns = (
+        db.scalars(
+            select(VulnerabilityRecord)
+            .where(VulnerabilityRecord.package_node_id.in_(latest_node_ids))
+            .order_by(VulnerabilityRecord.retrieved_at.desc())
+        ).all()
+        if latest_node_ids
+        else []
+    )
+
+    outdated_count = 0
+    for node in latest_nodes:
+        if node.is_direct:
+            _, is_outdated = compute_outdated_status(node.resolved_version, node.pypi_metadata)
+            if is_outdated:
+                outdated_count += 1
+
+    vuln_node_ids = {v.package_node_id for v in vulns if v.package_node_id is not None}
+    risk_distribution = {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}
+    crit_high_count = 0
+    for v in vulns:
+        sev = (v.severity.value if hasattr(v.severity, "value") else str(v.severity)).lower()
+        if sev in risk_distribution:
+            risk_distribution[sev] += 1
+        else:
+            risk_distribution["unknown"] += 1
+        if sev in {"critical", "high"}:
+            crit_high_count += 1
+
+    scenarios = db.scalars(
+        select(UpgradeScenario)
+        .where(UpgradeScenario.repository_id.in_(repo_ids))
+        .order_by(UpgradeScenario.created_at.desc())
+    ).all()
+    pending_simulations = sum(
+        1
+        for sc in scenarios
+        if (sc.status.value if hasattr(sc.status, "value") else str(sc.status))
+        in {"pending", "resolving", "simulating"}
+    )
+    successful_scenarios = sum(
+        1
+        for sc in scenarios
+        if (sc.status.value if hasattr(sc.status, "value") else str(sc.status)) == "completed"
+    )
+    scenario_ids = [sc.id for sc in scenarios]
+    approved_or_rejected_ids = (
+        set(
+            db.scalars(
+                select(Approval.scenario_id).where(Approval.scenario_id.in_(scenario_ids))
+            ).all()
+        )
+        if scenario_ids
+        else set()
+    )
+    pending_approvals = sum(
+        1
+        for sc in scenarios
+        if (sc.status.value if hasattr(sc.status, "value") else str(sc.status)) == "completed"
+        and sc.id not in approved_or_rejected_ids
+    )
+
+    failed_jobs = (
+        db.scalar(
+            select(func.count())
+            .select_from(Job)
+            .where(Job.repository_id.in_(repo_ids), Job.status == "failed")
+        )
+        or 0
+    )
+
+    recent_alerts = []
+    for v in vulns[:6]:
+        node = node_by_id.get(v.package_node_id) if v.package_node_id else None
+        snap = (
+            next((s for s in latest_snapshot_by_repo.values() if node and s.id == node.snapshot_id), None)
+        )
+        recent_alerts.append(
+            {
+                "id": str(v.id),
+                "advisory_id": v.advisory_id,
+                "package_name": v.package_name,
+                "severity": v.severity.value if hasattr(v.severity, "value") else str(v.severity),
+                "cvss_score": float(v.cvss_score) if v.cvss_score is not None else None,
+                "repository_id": str(snap.repository_id) if snap else None,
+                "repository_name": repo_names.get(snap.repository_id, "") if snap else "",
+                "summary": v.summary,
+            }
+        )
+
+    recent_repositories = []
+    for repo in repos[:5]:
+        latest_snap = latest_snapshot_by_repo.get(repo.id)
+        stats = latest_snap.stats if latest_snap else {}
+        recent_repositories.append(
+            {
+                "id": str(repo.id),
+                "name": repo.name,
+                "source_type": repo.source_type,
+                "python_version": repo.python_version,
+                "latest_snapshot_id": str(latest_snap.id) if latest_snap else None,
+                "latest_commit_sha": latest_snap.commit_sha if latest_snap else None,
+                "node_count": stats.get("node_count", 0),
+                "vulnerability_count": stats.get("vulnerability_count", 0),
+                "created_at": repo.created_at.isoformat(),
+            }
+        )
+
+    dependency_trends = [
+        {
+            "label": f"{repo_names.get(s.repository_id, 'repo')[:12]}@{s.commit_sha[:7]}",
+            "node_count": int(s.stats.get("node_count", 0)),
+            "direct_count": int(s.stats.get("direct_count", 0)),
+            "vulnerability_count": int(s.stats.get("vulnerability_count", 0)),
+            "created_at": s.created_at.isoformat(),
+        }
+        for s in reversed(snapshots[:10])
+    ]
+
     return {
-        "repository_count": repository_count,
-        "snapshot_count": snapshot_count,
+        "repository_count": len(repos),
+        "snapshot_count": len(snapshot_ids),
+        "total_dependencies": len(latest_nodes),
+        "vulnerable_dependencies": len(vuln_node_ids),
+        "critical_high_vulnerabilities": crit_high_count,
+        "outdated_dependencies": outdated_count,
         "pending_simulations": pending_simulations,
-        "vulnerability_count": vulnerability_count,
+        "successful_scenarios": successful_scenarios,
+        "pending_approvals": pending_approvals,
+        "vulnerability_count": len(vulns),
         "failed_jobs": failed_jobs,
+        "risk_distribution": risk_distribution,
         "recent_scenarios": [
             {
                 "id": str(item.id),
                 "repository_id": str(item.repository_id),
+                "repository_name": repo_names.get(item.repository_id, ""),
                 "name": item.name,
                 "status": item.status.value if hasattr(item.status, "value") else str(item.status),
                 "static_risk_level": (
                     item.static_risk_level.value if item.static_risk_level else None
                 ),
+                "observed_risk_level": (
+                    item.observed_risk_level.value if item.observed_risk_level else None
+                ),
                 "created_at": item.created_at.isoformat(),
             }
-            for item in recent_scenarios
+            for item in scenarios[:5]
         ],
+        "recent_repositories": recent_repositories,
+        "recent_alerts": recent_alerts,
+        "dependency_trends": dependency_trends,
     }
 
 
 @router.get("/repositories/{repo_id}", response_model=RepositoryDetail)
-def get_repository(repo_id: UUID, db: Session = Depends(get_db)) -> RepositoryDetail:
-    repo = db.get(Repository, repo_id)
-    if repo is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
+def get_repository(
+    repo_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RepositoryDetail:
+    repo = require_repository_access(db, repo_id, current_user)
     snaps = db.scalars(
         select(Snapshot)
         .where(Snapshot.repository_id == repo_id)
@@ -223,10 +418,12 @@ def get_repository(repo_id: UUID, db: Session = Depends(get_db)) -> RepositoryDe
 
 
 @router.delete("/repositories/{repo_id}", status_code=status.HTTP_204_NO_CONTENT)
-def delete_repository(repo_id: UUID, db: Session = Depends(get_db)) -> None:
-    repo = db.get(Repository, repo_id)
-    if repo is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
+def delete_repository(
+    repo_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
+    repo = require_repository_access(db, repo_id, current_user)
     active_jobs = db.scalars(
         select(Job).where(
             Job.repository_id == repo_id,
@@ -269,11 +466,10 @@ def delete_repository(repo_id: UUID, db: Session = Depends(get_db)) -> None:
 def create_snapshots(
     repo_id: UUID,
     payload: SnapshotCreateRequest,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> JobAcceptedResponse:
-    repo = db.get(Repository, repo_id)
-    if repo is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
+    repo = require_repository_access(db, repo_id, current_user)
     job = Job(
         job_type="ingest",
         repository_id=repo.id,

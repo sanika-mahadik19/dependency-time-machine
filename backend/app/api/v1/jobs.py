@@ -2,25 +2,25 @@ from __future__ import annotations
 
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
+from app.core.deps import get_current_user, require_job_access
 from app.db.session import get_db
-from app.models.governance import Job
+from app.models.auth import User
 from app.schemas.common import JobStatusResponse
 
 router = APIRouter()
 
 
 @router.get("/jobs/{job_id}", response_model=JobStatusResponse)
-def get_job_status(job_id: UUID, db: Session = Depends(get_db)) -> JobStatusResponse:
+def get_job_status(
+    job_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> JobStatusResponse:
     """Poll asynchronous background job state."""
-    job = db.get(Job, job_id)
-    if job is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Job {job_id} not found",
-        )
+    job = require_job_access(db, job_id, current_user)
     return JobStatusResponse(
         id=job.id,
         job_type=job.job_type,

@@ -60,6 +60,7 @@ export function DependencyCanvas({
         const pos = g.node(n.id);
         const diffState = diffHighlight?.[n.name];
         let borderColor = n.is_direct ? "#38bdf8" : "#475569";
+        if (n.is_outdated) borderColor = "#f59e0b";
         if (n.vulnerability_count > 0) borderColor = "#f43f5e";
         if (diffState === "upgraded") borderColor = "#f59e0b";
         if (diffState === "added") borderColor = "#10b981";

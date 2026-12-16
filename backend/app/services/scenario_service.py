@@ -289,6 +289,70 @@ def create_upgrade_scenario(
         f.scenario_id = scenario.id
         db.add(f)
 
+    # Seed deterministic evidence-backed recommendations from static compatibility, conflicts, & OSV
+    deterministic_recs: list[Recommendation] = []
+    if resolution_conflict:
+        deterministic_recs.append(
+            Recommendation(
+                scenario_id=scenario.id,
+                rank=len(deterministic_recs) + 1,
+                plan_type="conflict_resolution",
+                candidate_plan={"target_packages": norm_targets, "conflicts": res.conflicts},
+                evidence_type=EvidenceType.OBSERVED,
+                validation_status="unverified",
+                rationale=(
+                    "Dry-run dependency resolution reported constraint conflicts: "
+                    + "; ".join(res.conflicts[:3])
+                ),
+                trade_offs={"requires_co_upgrade_or_pin_relaxation": True},
+            )
+        )
+    for m_idx, f in enumerate(static_findings):
+        if f.category == "api_compat" and m_idx < 3:
+            deterministic_recs.append(
+                Recommendation(
+                    scenario_id=scenario.id,
+                    rank=len(deterministic_recs) + 1,
+                    plan_type="compatibility_review",
+                    candidate_plan={"affected_paths": f.affected_paths},
+                    evidence_type=EvidenceType.STATIC,
+                    validation_status="unverified",
+                    rationale=f"{f.title}. {f.explanation}",
+                    trade_offs={"static_candidate_only": True},
+                )
+            )
+    for pkg, _, to_ver in upgrades:
+        base_node = node_map.get(pkg)
+        if base_node:
+            base_vulns = db.scalars(
+                select(VulnerabilityRecord).where(VulnerabilityRecord.package_node_id == base_node.id)
+            ).all()
+            for bv in base_vulns[:2]:
+                if bv.fixed_versions:
+                    deterministic_recs.append(
+                        Recommendation(
+                            scenario_id=scenario.id,
+                            rank=len(deterministic_recs) + 1,
+                            plan_type="security_patch",
+                            candidate_plan={
+                                "package": pkg,
+                                "advisory_id": bv.advisory_id,
+                                "fixed_versions": bv.fixed_versions,
+                                "target_version": to_ver,
+                            },
+                            evidence_type=EvidenceType.OBSERVED,
+                            validation_status="unverified",
+                            rationale=(
+                                f"Current {pkg}=={base_node.resolved_version} is affected by "
+                                f"{bv.advisory_id} ({bv.severity.value if hasattr(bv.severity, 'value') else bv.severity}); "
+                                f"fixed in {', '.join(bv.fixed_versions[:3])}."
+                            ),
+                            trade_offs={"unresolved_if_not_patched": True},
+                        )
+                    )
+    for rec in deterministic_recs:
+        db.add(rec)
+
     db.commit()
     db.refresh(scenario)
     return scenario
@@ -433,79 +497,213 @@ def execute_scenario_simulation(
     scenario.observed_risk_level = RiskLevel(obs_level)
     scenario.observed_risk_reasons = obs_reasons
 
-    # Grounded investigation report (inferred)
-    if enable_llm_investigation:
-        all_findings = db.scalars(select(Finding).where(Finding.scenario_id == scenario.id)).all()
-        usages = db.scalars(select(ApiUsage).where(ApiUsage.snapshot_id == snap.id)).all()
-        valid_ids = {f.id for f in all_findings} | {u.id for u in usages}
-        if upgraded_run:
-            valid_ids.add(upgraded_run.id)
-
-        evidence_bundle = {
-            "scenario": {
-                "id": str(scenario.id),
-                "target_packages": scenario.target_packages,
-                "static_risk_level": scenario.static_risk_level.value if scenario.static_risk_level else None,
-                "observed_risk_level": obs_level,
-            },
-            "newly_failing_tests": failing_bundle[:5],
-            "static_findings": [
-                {
-                    "id": str(f.id),
-                    "category": f.category,
-                    "title": f.title,
-                    "affected_paths": f.affected_paths,
-                }
-                for f in all_findings
-                if f.evidence_type == EvidenceType.STATIC
-            ][:10],
-            "api_usages": [
-                {
-                    "id": str(u.id),
-                    "file_path": u.file_path,
-                    "line_number": u.line_number,
-                    "symbol_path": u.symbol_path,
-                }
-                for u in usages
-            ][:15],
-        }
-        report = generate_grounded_failure_report(evidence_bundle, valid_ids)
+    # Add sandbox-validated outcome recommendation
+    if obs_level == "low" and upg_res.install_exit_code == 0:
         db.add(
-            Finding(
-                snapshot_id=snap.id,
+            Recommendation(
                 scenario_id=scenario.id,
-                category="llm_explanation",
-                severity=Severity.INFO if not failing_bundle else Severity.MEDIUM,
-                evidence_type=EvidenceType.INFERRED,
-                title="AI Failure Investigation Summary",
-                explanation=report.get("root_cause_summary", ""),
-                affected_paths=[],
-                evidence_refs=[
-                    {"type": "finding", "id": str(fid), "detail": "observed failure"}
-                    for fid in sorted(observed_finding_ids)[:5]
-                ],
-                uncertainty=report.get("limitations_and_uncertainty"),
+                rank=1,
+                plan_type="target_upgrade",
+                candidate_plan={"target_packages": scenario.target_packages},
+                evidence_type=EvidenceType.OBSERVED,
+                validation_status="validated_pass",
+                validation_test_run_id=upgraded_run.id if upgraded_run else None,
+                rationale=(
+                    f"Sandbox run passed full test suite ({upgraded_run.passed_count} passed, "
+                    "0 newly failing) with zero unresolved high/critical OSV advisories."
+                ),
+                trade_offs={"unexecuted_tests": len(diff.unexecuted_tests)},
             )
         )
-        for idx, hint in enumerate(report.get("minimal_fix_hints", []), start=1):
-            db.add(
-                Recommendation(
-                    scenario_id=scenario.id,
-                    rank=idx,
-                    plan_type="code_change_hint",
-                    candidate_plan=hint,
-                    evidence_type=EvidenceType.INFERRED,
-                    validation_status="unverified",
-                    rationale=hint.get("description", ""),
-                    trade_offs={"requires_sandbox_validation": True},
-                )
+    elif len(diff.newly_failing) > 0 or upg_res.install_exit_code != 0:
+        db.add(
+            Recommendation(
+                scenario_id=scenario.id,
+                rank=1,
+                plan_type="hold_or_remediate",
+                candidate_plan={"target_packages": scenario.target_packages},
+                evidence_type=EvidenceType.OBSERVED,
+                validation_status="validated_fail",
+                validation_test_run_id=upgraded_run.id if upgraded_run else None,
+                rationale=(
+                    f"Sandbox run failed (install_exit={upg_res.install_exit_code}, "
+                    f"newly_failing={len(diff.newly_failing)}). Review failure findings before upgrading."
+                ),
+                trade_offs={"regression_detected": True},
             )
+        )
+    db.flush()
+
+    # Grounded investigation report (inferred)
+    if enable_llm_investigation:
+        investigate_scenario_sync(db, scenario)
 
     scenario.status = ScenarioStatus.COMPLETED
     scenario.completed_at = datetime.now(UTC)
     db.commit()
     db.refresh(scenario)
     return scenario
+
+
+def investigate_scenario_sync(db: Session, scenario: UpgradeScenario) -> dict[str, Any]:
+    """Build sanitized evidence bundle from persisted DB records and run grounded AI investigation."""
+    snap = db.get(Snapshot, scenario.base_snapshot_id)
+    all_findings = list(db.scalars(select(Finding).where(Finding.scenario_id == scenario.id)).all())
+    test_runs = list(db.scalars(select(TestRun).where(TestRun.scenario_id == scenario.id)).all())
+    usages = (
+        list(db.scalars(select(ApiUsage).where(ApiUsage.snapshot_id == snap.id)).all())
+        if snap
+        else []
+    )
+    snap_node_ids = (
+        list(db.scalars(select(PackageNode.id).where(PackageNode.snapshot_id == snap.id)).all())
+        if snap
+        else []
+    )
+    vulns = (
+        list(
+            db.scalars(
+                select(VulnerabilityRecord).where(VulnerabilityRecord.package_node_id.in_(snap_node_ids))
+            ).all()
+        )
+        if snap_node_ids
+        else []
+    )
+
+    # Remove prior llm_explanation finding so on-demand re-runs stay clean
+    for existing_f in list(all_findings):
+        if existing_f.category == "llm_explanation" and existing_f.evidence_type == EvidenceType.INFERRED:
+            db.delete(existing_f)
+    all_findings = [
+        f
+        for f in all_findings
+        if not (f.category == "llm_explanation" and f.evidence_type == EvidenceType.INFERRED)
+    ]
+    db.flush()
+
+    valid_ids = (
+        {f.id for f in all_findings}
+        | {u.id for u in usages}
+        | {v.id for v in vulns}
+        | {tr.id for tr in test_runs}
+    )
+
+    failing_bundle = [
+        {
+            "id": str(f.id),
+            "nodeid": f.affected_paths[0] if f.affected_paths else f.title,
+            "error_type": f.category,
+            "message": sanitize_untrusted_text(f.title, max_chars=250),
+            "traceback_excerpt": sanitize_untrusted_text(f.explanation, max_chars=1200),
+        }
+        for f in all_findings
+        if f.evidence_type == EvidenceType.OBSERVED and f.category == "test_failure"
+    ][:5]
+
+    evidence_bundle = {
+        "scenario": {
+            "id": str(scenario.id),
+            "name": scenario.name,
+            "target_packages": scenario.target_packages,
+            "static_risk_level": scenario.static_risk_level.value if scenario.static_risk_level else None,
+            "static_risk_score": scenario.static_risk_score,
+            "observed_risk_level": scenario.observed_risk_level.value if scenario.observed_risk_level else None,
+        },
+        "conflicts": (scenario.resolution_result or {}).get("conflicts", [])[:10],
+        "newly_failing_tests": failing_bundle,
+        "test_runs": [
+            {
+                "id": str(tr.id),
+                "run_role": tr.run_role,
+                "exit_code": tr.exit_code,
+                "passed_count": tr.passed_count,
+                "failed_count": tr.failed_count,
+                "error_count": tr.error_count,
+            }
+            for tr in test_runs
+        ],
+        "static_findings": [
+            {
+                "id": str(f.id),
+                "category": f.category,
+                "title": f.title,
+                "affected_paths": f.affected_paths,
+            }
+            for f in all_findings
+            if f.evidence_type == EvidenceType.STATIC
+        ][:10],
+        "api_usages": [
+            {
+                "id": str(u.id),
+                "file_path": u.file_path,
+                "line_number": u.line_number,
+                "symbol_path": u.symbol_path,
+            }
+            for u in usages
+        ][:15],
+        "vulnerabilities": [
+            {
+                "id": str(v.id),
+                "package_name": v.package_name,
+                "advisory_id": v.advisory_id,
+                "severity": v.severity.value if hasattr(v.severity, "value") else str(v.severity),
+                "fixed_versions": v.fixed_versions,
+            }
+            for v in vulns
+        ][:10],
+    }
+
+    report = generate_grounded_failure_report(evidence_bundle, valid_ids)
+    explanation_parts = [report.get("root_cause_summary", "")]
+    for claim in report.get("claims", []):
+        explanation_parts.append(f"- {claim['statement']}")
+    if report.get("suggested_next_steps"):
+        explanation_parts.append(
+            "Next steps: " + " | ".join(report["suggested_next_steps"])
+        )
+
+    ai_finding = Finding(
+        snapshot_id=snap.id if snap else None,
+        scenario_id=scenario.id,
+        category="llm_explanation",
+        severity=Severity.INFO if not failing_bundle else Severity.MEDIUM,
+        evidence_type=EvidenceType.INFERRED,
+        title=(
+            f"AI Failure Investigation Summary ({report.get('provider', 'fallback')})"
+            if not report.get("fallback")
+            else "Deterministic Investigation Summary (AI Fallback)"
+        ),
+        explanation="\n".join(p for p in explanation_parts if p),
+        affected_paths=[],
+        evidence_refs=[
+            {"type": "finding", "id": str(f.id), "detail": f.title[:120]}
+            for f in all_findings[:5]
+        ],
+        uncertainty=report.get("limitations_and_uncertainty"),
+    )
+    db.add(ai_finding)
+
+    existing_recs = db.scalars(
+        select(Recommendation).where(Recommendation.scenario_id == scenario.id)
+    ).all()
+    next_rank = len(existing_recs) + 1
+    for hint in report.get("minimal_fix_hints", []):
+        db.add(
+            Recommendation(
+                scenario_id=scenario.id,
+                rank=next_rank,
+                plan_type="code_change_hint",
+                candidate_plan=hint,
+                evidence_type=EvidenceType.INFERRED,
+                validation_status="unverified",
+                rationale=hint.get("description", ""),
+                trade_offs={"requires_sandbox_validation": True},
+            )
+        )
+        next_rank += 1
+
+    db.commit()
+    return report
 
 
 def _persist_test_run(
@@ -623,6 +821,7 @@ def record_approval(
     confirm_payload_hash: str,
     approval_status: str = "approved",
     reviewer_comment: str = "",
+    reviewer_user_id: UUID | None = None,
 ) -> Approval:
     """Persist explicit human approval + immutable AuditLog before external GitHub side effects."""
     computed_hash = hashlib.sha256(payload_preview.encode("utf-8")).hexdigest()
@@ -638,6 +837,7 @@ def record_approval(
         payload_hash=computed_hash,
         payload_preview=payload_preview,
         approved_by=approved_by,
+        reviewer_user_id=reviewer_user_id,
         status=approval_status,
         reviewer_comment=reviewer_comment,
     )

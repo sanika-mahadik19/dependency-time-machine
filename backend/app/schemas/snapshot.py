@@ -19,6 +19,8 @@ class PackageNodeDTO(BaseModel):
     pypi_metadata: dict
     source: str
     vulnerability_count: int = 0
+    latest_version: str | None = None
+    is_outdated: bool = False
 
 
 class DependencyEdgeDTO(BaseModel):

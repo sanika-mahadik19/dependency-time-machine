@@ -2,6 +2,14 @@ export type EvidenceType = "observed" | "static" | "inferred";
 export type RiskLevel = "low" | "medium" | "high" | "critical";
 export type Severity = "info" | "low" | "medium" | "high" | "critical";
 
+export interface UserProfile {
+  id: string;
+  email: string;
+  full_name: string;
+  role: string;
+  created_at: string;
+}
+
 export interface RepositorySummary {
   id: string;
   name: string;
@@ -43,6 +51,8 @@ export interface PackageNodeDTO {
   pypi_metadata: Record<string, unknown>;
   source: string;
   vulnerability_count: number;
+  latest_version?: string | null;
+  is_outdated?: boolean;
 }
 
 export interface DependencyEdgeDTO {
@@ -63,6 +73,145 @@ export interface GraphResponse {
   nodes: PackageNodeDTO[];
   edges: DependencyEdgeDTO[];
   stats: Record<string, unknown>;
+}
+
+export interface DashboardSummary {
+  repository_count: number;
+  snapshot_count: number;
+  total_dependencies: number;
+  vulnerable_dependencies: number;
+  critical_high_vulnerabilities: number;
+  outdated_dependencies: number;
+  pending_simulations: number;
+  successful_scenarios: number;
+  pending_approvals: number;
+  vulnerability_count: number;
+  failed_jobs: number;
+  risk_distribution: {
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+    unknown: number;
+  };
+  recent_scenarios: Array<{
+    id: string;
+    repository_id: string;
+    repository_name?: string;
+    name: string;
+    status: string;
+    static_risk_level: RiskLevel | null;
+    observed_risk_level?: RiskLevel | null;
+    created_at: string;
+  }>;
+  recent_repositories: Array<{
+    id: string;
+    name: string;
+    source_type: string;
+    python_version: string;
+    latest_snapshot_id: string | null;
+    latest_commit_sha: string | null;
+    node_count: number;
+    vulnerability_count: number;
+    created_at: string;
+  }>;
+  recent_alerts: Array<{
+    id: string;
+    advisory_id: string;
+    package_name: string;
+    severity: Severity;
+    cvss_score: number | null;
+    repository_id: string | null;
+    repository_name: string;
+    summary: string;
+  }>;
+  dependency_trends: Array<{
+    label: string;
+    node_count: number;
+    direct_count: number;
+    vulnerability_count: number;
+    created_at: string;
+  }>;
+}
+
+export interface PortfolioVulnerability {
+  id: string;
+  package_name: string;
+  resolved_version: string | null;
+  latest_version: string | null;
+  is_outdated: boolean;
+  advisory_id: string;
+  aliases: string[];
+  severity: Severity;
+  cvss_score: number | null;
+  fixed_versions: string[];
+  summary: string;
+  retrieved_at: string;
+  snapshot_id: string | null;
+  repository_id: string | null;
+  repository_name: string;
+}
+
+export interface PortfolioScenario {
+  id: string;
+  repository_id: string;
+  repository_name: string;
+  base_snapshot_id: string;
+  name: string;
+  status: string;
+  target_packages: Record<string, string>;
+  static_risk_level: RiskLevel | null;
+  static_risk_score: number | null;
+  observed_risk_level: RiskLevel | null;
+  findings_count: number;
+  approval_status: string;
+  created_at: string;
+  completed_at: string | null;
+}
+
+export interface PortfolioReport {
+  scenario_id: string;
+  repository_id: string;
+  repository_name: string;
+  scenario_name: string;
+  status: string;
+  target_packages: Record<string, string>;
+  static_risk_level: RiskLevel | null;
+  static_risk_score: number | null;
+  observed_risk_level: RiskLevel | null;
+  baseline_passed: number | null;
+  baseline_failed: number | null;
+  upgraded_passed: number | null;
+  upgraded_failed: number | null;
+  approval_status: string;
+  approved_by: string | null;
+  created_at: string;
+}
+
+export interface PortfolioApprovalsResponse {
+  pending_scenarios: Array<{
+    scenario_id: string;
+    repository_id: string;
+    repository_name: string;
+    scenario_name: string;
+    status: string;
+    static_risk_level: RiskLevel | null;
+    observed_risk_level: RiskLevel | null;
+    created_at: string;
+  }>;
+  decisions: Array<{
+    id: string;
+    scenario_id: string;
+    scenario_name: string;
+    repository_id: string | null;
+    repository_name: string;
+    action: string;
+    target_ref: string;
+    status: string;
+    approved_by: string;
+    reviewer_comment: string;
+    approved_at: string;
+  }>;
 }
 
 export interface RiskReasonDTO {

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 200" fill="none">
+  <rect x="10" y="10" width="400" height="180" rx="16" fill="#0F172A" stroke="#1E293B" stroke-width="2"/>
+  <rect x="28" y="36" width="112" height="128" rx="12" fill="#1E293B" stroke="#38BDF8" stroke-width="1.5"/>
+  <text x="42" y="60" fill="#7DD3FC" font-family="ui-monospace, monospace" font-size="11">EGRESS PROXY</text>
+  <text x="42" y="82" fill="#CBD5E1" font-family="ui-sans-serif, sans-serif" font-size="11">Allowlisted PyPI</text>
+  <text x="42" y="100" fill="#64748B" font-family="ui-sans-serif, sans-serif" font-size="10">Install Phase Only</text>
+  <path d="M140 100H184" stroke="#38BDF8" stroke-width="2.5" stroke-dasharray="4 4"/>
+  <rect x="184" y="28" width="208" height="144" rx="12" fill="#090D16" stroke="#10B981" stroke-width="2"/>
+  <text x="202" y="54" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="11">ISOLATED SANDBOX</text>
+  <rect x="202" y="68" width="172" height="24" rx="6" fill="#1E293B"/>
+  <text x="212" y="84" fill="#E2E8F0" font-family="ui-monospace, monospace" font-size="11">--network=none (Tests)</text>
+  <rect x="202" y="100" width="172" height="24" rx="6" fill="#1E293B"/>
+  <text x="212" y="116" fill="#E2E8F0" font-family="ui-monospace, monospace" font-size="11">Non-root UID 10001</text>
+  <rect x="202" y="132" width="172" height="24" rx="6" fill="#1E293B"/>
+  <text x="212" y="148" fill="#E2E8F0" font-family="ui-monospace, monospace" font-size="11">--cap-drop ALL / RO</text>
+</svg>

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 420" fill="none">
+  <defs>
+    <linearGradient id="bgGlow" x1="0" y1="0" x2="640" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <linearGradient id="lineGrad" x1="90" y1="210" x2="550" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="420" rx="24" fill="url(#bgGlow)"/>
+  <g opacity="0.16" stroke="#94A3B8" stroke-width="1">
+    <path d="M40 80H600M40 160H600M40 240H600M40 320H600"/>
+    <path d="M120 40V380M240 40V380M360 40V380M480 40V380"/>
+  </g>
+  <path d="M90 250C170 250 185 170 265 170C345 170 355 245 435 245C495 245 510 140 555 140" stroke="url(#lineGrad)" stroke-width="4" stroke-linecap="round"/>
+  <path d="M265 170C315 170 330 110 415 110C475 110 510 140 555 140" stroke="#38BDF8" stroke-width="2.5" stroke-dasharray="6 6" stroke-linecap="round"/>
+  <path d="M265 170C315 170 340 310 435 310H540" stroke="#F43F5E" stroke-width="2.5" stroke-dasharray="5 5" stroke-linecap="round"/>
+  <circle cx="90" cy="250" r="14" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/>
+  <circle cx="265" cy="170" r="18" fill="#0F172A" stroke="#818CF8" stroke-width="3.5"/>
+  <circle cx="415" cy="110" r="13" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/>
+  <circle cx="435" cy="245" r="15" fill="#0F172A" stroke="#10B981" stroke-width="3"/>
+  <circle cx="555" cy="140" r="18" fill="#064E3B" stroke="#10B981" stroke-width="3.5"/>
+  <circle cx="435" cy="310" r="12" fill="#4C0519" stroke="#F43F5E" stroke-width="3"/>
+  <rect x="64" y="280" width="128" height="44" rx="10" fill="#1E293B" stroke="#334155"/>
+  <text x="80" y="307" fill="#E2E8F0" font-family="ui-monospace, monospace" font-size="13">t0: v2.31.0</text>
+  <rect x="210" y="70" width="142" height="44" rx="10" fill="#1E293B" stroke="#4F46E5"/>
+  <text x="224" y="97" fill="#C7D2FE" font-family="ui-monospace, monospace" font-size="13">AST + OSV</text>
+  <rect x="444" y="56" width="154" height="48" rx="10" fill="#064E3B" stroke="#10B981"/>
+  <text x="462" y="85" fill="#A7F3D0" font-family="ui-monospace, monospace" font-size="13">Sandbox Pass</text>
+  <rect x="372" y="336" width="176" height="40" rx="10" fill="#4C0519" stroke="#F43F5E"/>
+  <text x="390" y="361" fill="#FECDD3" font-family="ui-monospace, monospace" font-size="12">Regression Blocked</text>
+</svg>

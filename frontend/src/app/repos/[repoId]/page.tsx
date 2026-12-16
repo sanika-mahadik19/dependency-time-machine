@@ -16,8 +16,34 @@ export default function RepoOverviewPage() {
   const [scenarioName, setScenarioName] = useState("");
   const [creatingScenario, setCreatingScenario] = useState(false);
   const [scenarioError, setScenarioError] = useState<string | null>(null);
+  const [commitShaInput, setCommitShaInput] = useState("");
+  const [creatingSnap, setCreatingSnap] = useState(false);
+  const [snapMsg, setSnapMsg] = useState<string | null>(null);
+  const [vulns, setVulns] = useState<
+    Array<{
+      id: string;
+      package_name: string;
+      advisory_id: string;
+      severity: string;
+      fixed_versions: string[];
+      summary: string;
+    }>
+  >([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const loadRepoData = async () => {
+    const [repository, repositoryScenarios] = await Promise.all([
+      dtmApi.getRepository(repoId),
+      dtmApi.listScenarios(repoId),
+    ]);
+    setRepo(repository);
+    setScenarios(repositoryScenarios);
+    if (repository.snapshots[0]) {
+      const v = await dtmApi.listSnapshotVulnerabilities(repository.snapshots[0].id);
+      setVulns(v);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -27,10 +53,13 @@ export default function RepoOverviewPage() {
       dtmApi.getRepository(repoId),
       dtmApi.listScenarios(repoId),
     ])
-      .then(([repository, repositoryScenarios]) => {
-        if (active) {
-          setRepo(repository);
-          setScenarios(repositoryScenarios);
+      .then(async ([repository, repositoryScenarios]) => {
+        if (!active) return;
+        setRepo(repository);
+        setScenarios(repositoryScenarios);
+        if (repository.snapshots[0]) {
+          const v = await dtmApi.listSnapshotVulnerabilities(repository.snapshots[0].id);
+          if (active) setVulns(v);
         }
       })
       .catch((cause: unknown) => {
@@ -47,6 +76,35 @@ export default function RepoOverviewPage() {
   }, [repoId]);
 
   const latestSnap = repo?.snapshots?.[0];
+
+  const handleCreateSnapshot = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!commitShaInput.trim()) return;
+    setScenarioError(null);
+    setSnapMsg(null);
+    setCreatingSnap(true);
+    try {
+      const res = await dtmApi.createSnapshots(repoId, [commitShaInput.trim()]);
+      setSnapMsg(`Snapshot job ${res.job_id} (${res.status}). Polling...`);
+      const poll = setInterval(async () => {
+        const job = await dtmApi.getJob(res.job_id);
+        setSnapMsg(`Snapshot job (${job.status}) — ${job.current_step || "queued"}`);
+        if (job.status === "completed" || job.status === "failed") {
+          clearInterval(poll);
+          setCreatingSnap(false);
+          if (job.status === "failed" && job.error_message) {
+            setScenarioError(job.error_message);
+          } else {
+            setCommitShaInput("");
+            await loadRepoData();
+          }
+        }
+      }, 2000);
+    } catch (cause) {
+      setCreatingSnap(false);
+      setScenarioError(cause instanceof Error ? cause.message : "Failed to create snapshot.");
+    }
+  };
 
   const handleCreateScenario = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -121,6 +179,20 @@ export default function RepoOverviewPage() {
         </div>
       )}
 
+      {latestSnap && Object.keys(latestSnap.manifest_hashes || {}).length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/50 px-4 py-3 text-xs">
+          <span className="font-semibold text-slate-300">Detected Manifests:</span>
+          {Object.keys(latestSnap.manifest_hashes).map((manifest) => (
+            <span
+              key={manifest}
+              className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 font-mono text-sky-300"
+            >
+              {manifest}
+            </span>
+          ))}
+        </div>
+      )}
+
       {latestSnap && (
         <form
           onSubmit={handleCreateScenario}
@@ -157,7 +229,28 @@ export default function RepoOverviewPage() {
       )}
 
       <section className="space-y-3">
-        <h2 className="text-lg font-semibold text-white">Snapshots</h2>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h2 className="text-lg font-semibold text-white">Snapshots</h2>
+          {repo.source_type !== "zip_upload" && (
+            <form onSubmit={handleCreateSnapshot} className="flex items-center gap-2">
+              <input
+                className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-white"
+                placeholder="Commit SHA or branch (e.g. main)"
+                value={commitShaInput}
+                onChange={(e) => setCommitShaInput(e.target.value)}
+                required
+              />
+              <button
+                type="submit"
+                disabled={creatingSnap}
+                className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs text-sky-300 hover:bg-sky-500/25 disabled:opacity-50"
+              >
+                {creatingSnap ? "Snapshotting..." : "Create Snapshot"}
+              </button>
+            </form>
+          )}
+        </div>
+        {snapMsg && <p className="text-xs text-sky-300">{snapMsg}</p>}
         <div className="overflow-hidden rounded-xl border border-slate-800">
           <table className="w-full text-left text-sm">
             <thead className="bg-slate-900 text-xs uppercase text-slate-400">
@@ -205,6 +298,41 @@ export default function RepoOverviewPage() {
             </tbody>
           </table>
         </div>
+      </section>
+
+      <section className="space-y-3">
+        <h2 className="text-lg font-semibold text-white">
+          Latest Snapshot OSV Vulnerabilities ({vulns.length})
+        </h2>
+        {latestSnap?.stats.vulnerability_data_status === "unavailable" && (
+          <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200">
+            OSV vulnerability lookup was unavailable during ingestion; do not assume packages are vulnerability-free.
+          </div>
+        )}
+        {vulns.length === 0 ? (
+          <p className="rounded-xl border border-slate-800 bg-slate-900/40 p-4 text-sm text-slate-400">
+            No OSV advisories matched resolved packages in the latest snapshot.
+          </p>
+        ) : (
+          <div className="grid gap-2">
+            {vulns.map((v) => (
+              <div key={v.id} className="rounded-xl border border-slate-800 bg-slate-900/50 p-4 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-mono font-semibold text-rose-300">
+                    {v.package_name} — {v.advisory_id}
+                  </span>
+                  <span className="rounded bg-rose-500/20 px-2 py-0.5 uppercase text-rose-200">
+                    {v.severity}
+                  </span>
+                </div>
+                <p className="mt-1 text-slate-300">{v.summary}</p>
+                {v.fixed_versions.length > 0 && (
+                  <p className="mt-1 text-emerald-300">Fixed in: {v.fixed_versions.join(", ")}</p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
       </section>
 
       <section className="space-y-3">

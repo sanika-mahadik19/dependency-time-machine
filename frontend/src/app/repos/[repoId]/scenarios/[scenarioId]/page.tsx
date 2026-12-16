@@ -39,6 +39,8 @@ export default function ScenarioWorkbenchPage() {
   const [error, setError] = useState<string | null>(null);
   const [simJob, setSimJob] = useState<JobStatusResponse | null>(null);
   const [simRunning, setSimRunning] = useState(false);
+  const [investigating, setInvestigating] = useState(false);
+  const [aiNote, setAiNote] = useState<string | null>(null);
 
   const [showApproval, setShowApproval] = useState(false);
   const [approvalMode, setApprovalMode] = useState<"approve" | "reject">("approve");
@@ -120,6 +122,25 @@ export default function ScenarioWorkbenchPage() {
     } catch (cause) {
       setSimRunning(false);
       setError(cause instanceof Error ? cause.message : "Failed to start simulation.");
+    }
+  };
+
+  const handleInvestigate = async () => {
+    setError(null);
+    setAiNote(null);
+    setInvestigating(true);
+    try {
+      const res = await dtmApi.investigateScenario(scenarioId);
+      setAiNote(
+        res.fallback
+          ? "AI provider not configured or unavailable — deterministic evidence summary generated."
+          : `AI investigation generated via ${res.provider || "provider"} (${res.model || "default"}).`
+      );
+      await loadAll();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Failed to run AI investigation.");
+    } finally {
+      setInvestigating(false);
     }
   };
 
@@ -205,6 +226,13 @@ export default function ScenarioWorkbenchPage() {
             {simRunning ? "Running Sandbox..." : "Run Sandbox Simulation"}
           </button>
           <button
+            onClick={handleInvestigate}
+            disabled={investigating}
+            className="rounded-lg border border-violet-500/40 bg-violet-500/10 px-4 py-2 text-sm text-violet-200 hover:bg-violet-500/20 disabled:opacity-50"
+          >
+            {investigating ? "Investigating..." : "Generate AI Analysis"}
+          </button>
+          <button
             onClick={() => {
               setApprovalMode("approve");
               setShowApproval(true);
@@ -248,6 +276,12 @@ export default function ScenarioWorkbenchPage() {
       {approvalMsg && (
         <div className="rounded-xl border border-emerald-500/40 bg-emerald-500/15 p-3 text-sm text-emerald-300">
           {approvalMsg}
+        </div>
+      )}
+
+      {aiNote && (
+        <div className="rounded-xl border border-violet-500/40 bg-violet-500/15 p-3 text-sm text-violet-200">
+          {aiNote}
         </div>
       )}
 

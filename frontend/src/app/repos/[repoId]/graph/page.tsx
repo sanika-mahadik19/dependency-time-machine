@@ -256,6 +256,14 @@ export default function TemporalGraphPage() {
             <div className="mt-3 space-y-2 text-xs text-slate-300">
               <div className="text-base font-bold text-sky-300">{selectedNode.name}</div>
               <div>Version: {selectedNode.resolved_version || "unresolved"}</div>
+              <div>
+                Latest on PyPI: {selectedNode.latest_version || "—"}
+                {selectedNode.is_outdated && (
+                  <span className="ml-2 rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                    OUTDATED
+                  </span>
+                )}
+              </div>
               <div>Constraint: {selectedNode.specifier || "transitive"}</div>
               <div>Dependency: {selectedNode.is_direct ? "direct" : "transitive"}</div>
               <div>

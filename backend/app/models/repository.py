@@ -76,6 +76,11 @@ scenario_status_enum = SQLEnum(
 class Repository(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "repositories"
 
+    owner_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     slug: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
     ecosystem: Mapped[str] = mapped_column(String(32), default="python", nullable=False)

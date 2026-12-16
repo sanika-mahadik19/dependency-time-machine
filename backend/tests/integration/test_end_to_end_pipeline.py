@@ -21,7 +21,7 @@ from app.models.graph import DependencyEdge, PackageNode
 from app.models.repository import Repository
 from app.sandbox_runner.docker_runner import SandboxExecutionResult
 from app.sandbox_runner.junit_parser import ParsedJUnitResult, TestCaseOutcome
-from app.services import repository_service
+from app.services import repository_service, scenario_service
 from app.services.repository_service import ingest_snapshot_sync
 from app.services.scenario_service import execute_scenario_simulation
 
@@ -53,6 +53,7 @@ def test_client_and_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         return resolver(requirements, **kwargs)
 
     monkeypatch.setattr(repository_service, "resolve_requirements", offline_resolver)
+    monkeypatch.setattr(scenario_service, "resolve_requirements", offline_resolver)
     monkeypatch.setattr(
         repository_service,
         "fetch_pypi_package_info",
@@ -63,6 +64,12 @@ def test_client_and_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "query_osv_batch",
         lambda *args, **kwargs: pytest.fail("Offline integration tests must not query OSV."),
     )
+    monkeypatch.setattr(
+        scenario_service,
+        "query_osv_batch",
+        lambda *args, **kwargs: pytest.fail("Offline integration tests must not query OSV."),
+    )
+    monkeypatch.setattr(settings, "app_env", "test")
 
     app = create_app()
 
@@ -75,6 +82,15 @@ def test_client_and_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     app.dependency_overrides[get_db] = override_get_db
     client = TestClient(app)
+    auth_resp = client.post(
+        "/api/v1/auth/register",
+        json={
+            "email": "tester@example.com",
+            "full_name": "Integration Tester",
+            "password": "StrongPassword123!",
+        },
+    )
+    assert auth_resp.status_code == 201
     yield client, TestingSession
     engine.dispose()
 
@@ -412,3 +428,15 @@ def test_full_ingest_scenario_simulation_report_and_approval(test_client_and_db)
         },
     )
     assert good_approval.status_code == 201
+
+    inv_resp = client.post(f"/api/v1/scenarios/{sc_id}/investigate")
+    assert inv_resp.status_code == 200
+    assert "root_cause_summary" in inv_resp.json()
+
+    vulns_resp = client.get(f"/api/v1/snapshots/{snap_id}/vulnerabilities")
+    assert vulns_resp.status_code == 200
+    assert vulns_resp.json() == []
+
+    recs_resp = client.get(f"/api/v1/scenarios/{sc_id}/recommendations")
+    assert recs_resp.status_code == 200
+    assert len(recs_resp.json()) >= 1

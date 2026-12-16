@@ -1,33 +1,66 @@
 import type {
   ApprovalDTO,
   AuditLogDTO,
+  DashboardSummary,
   FindingDTO,
   GraphResponse,
   JobStatusResponse,
   PackageVersionComparison,
+  PortfolioApprovalsResponse,
+  PortfolioReport,
+  PortfolioScenario,
+  PortfolioVulnerability,
   RecommendationDTO,
   RepositoryDetail,
   RepositorySummary,
   ScenarioDetail,
+  SnapshotSummary,
   TestCaseDiffItem,
   TestRunSummary,
+  UserProfile,
 } from "./types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || "/api/v1";
 
+export class ApiError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function parseApiErrorDetail(rawText: string, status: number): string {
+  try {
+    const parsed = JSON.parse(rawText) as { detail?: unknown };
+    if (typeof parsed.detail === "string") {
+      return parsed.detail;
+    }
+    if (Array.isArray(parsed.detail) && parsed.detail.length > 0) {
+      const first = parsed.detail[0] as { msg?: string };
+      if (first?.msg) return first.msg;
+    }
+  } catch {
+    // Plain text fallback
+  }
+  return rawText || `Request failed (${status})`;
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(`${API_BASE}${path}`, {
     ...init,
+    credentials: "include",
     headers: {
       ...(init?.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
-      "X-DTM-Reviewer": "local-reviewer",
       ...(init?.headers || {}),
     },
     cache: "no-store",
   });
   if (!resp.ok) {
     const errText = await resp.text();
-    throw new Error(`API ${resp.status}: ${errText}`);
+    const detail = parseApiErrorDetail(errText, resp.status);
+    throw new ApiError(resp.status, detail);
   }
   if (resp.status === 204) {
     return undefined as T;
@@ -36,32 +69,73 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const dtmApi = {
-  getDashboardSummary: () =>
-    apiFetch<{
-      repository_count: number;
-      snapshot_count: number;
-      pending_simulations: number;
-      vulnerability_count: number;
-      failed_jobs: number;
-      recent_scenarios: Array<{
-        id: string;
-        repository_id: string;
-        name: string;
-        status: string;
-        static_risk_level: string | null;
-        created_at: string;
-      }>;
-    }>("/dashboard/summary"),
+  // Authentication & user profile
+  register: (payload: { email: string; full_name: string; password: string }) =>
+    apiFetch<{ message: string; user: UserProfile }>("/auth/register", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  login: (payload: { email: string; password: string }) =>
+    apiFetch<{ message: string; user: UserProfile }>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  logout: () =>
+    apiFetch<{ message: string; user: null }>("/auth/logout", {
+      method: "POST",
+    }),
+  getMe: () => apiFetch<UserProfile>("/auth/me"),
+  updateMe: (payload: {
+    full_name?: string;
+    current_password?: string;
+    new_password?: string;
+  }) =>
+    apiFetch<UserProfile>("/auth/me", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  // Dashboard & Portfolio views
+  getDashboardSummary: () => apiFetch<DashboardSummary>("/dashboard/summary"),
+  listPortfolioVulnerabilities: (params?: {
+    severity?: string;
+    repo_id?: string;
+    search?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params?.severity) qs.set("severity", params.severity);
+    if (params?.repo_id) qs.set("repo_id", params.repo_id);
+    if (params?.search) qs.set("search", params.search);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<PortfolioVulnerability[]>(`/vulnerabilities${suffix}`);
+  },
+  listPortfolioScenarios: (params?: { repo_id?: string; status?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.repo_id) qs.set("repo_id", params.repo_id);
+    if (params?.status) qs.set("status", params.status);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return apiFetch<PortfolioScenario[]>(`/scenarios${suffix}`);
+  },
+  listPortfolioReports: () => apiFetch<PortfolioReport[]>("/reports"),
+  listPortfolioApprovals: (statusFilter?: string) =>
+    apiFetch<PortfolioApprovalsResponse>(
+      `/approvals${statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : ""}`
+    ),
+
+  // Repositories & Snapshots
   listRepositories: () =>
-    apiFetch<{ items: RepositorySummary[]; total: number }>("/repositories"),
+    apiFetch<{ items: RepositorySummary[]; total: number }>("/repositories?limit=100"),
   deleteRepository: (repoId: string) =>
     apiFetch<void>(`/repositories/${repoId}`, { method: "DELETE" }),
   getRepository: (repoId: string) => apiFetch<RepositoryDetail>(`/repositories/${repoId}`),
+  listRepositorySnapshots: (repoId: string) =>
+    apiFetch<{ items: SnapshotSummary[]; total: number }>(`/repositories/${repoId}/snapshots?limit=50`),
   registerRepository: (payload: {
     name: string;
     source_type: "local_path" | "git_url";
     source_uri: string;
     test_command?: string;
+    python_version?: string;
   }) =>
     apiFetch<{
       repository: RepositorySummary;
@@ -87,6 +161,24 @@ export const dtmApi = {
     apiFetch<GraphResponse>(
       `/snapshots/${snapshotId}/graph${depth ? `?depth=${depth}` : ""}`
     ),
+  createSnapshots: (repoId: string, commitShas: string[]) =>
+    apiFetch<{ job_id: string; status: string; poll_url: string }>(
+      `/repositories/${repoId}/snapshots`,
+      { method: "POST", body: JSON.stringify({ commit_shas: commitShas }) }
+    ),
+  listSnapshotVulnerabilities: (snapshotId: string) =>
+    apiFetch<
+      Array<{
+        id: string;
+        package_name: string;
+        advisory_id: string;
+        aliases: string[];
+        severity: string;
+        cvss_score: number | null;
+        fixed_versions: string[];
+        summary: string;
+      }>
+    >(`/snapshots/${snapshotId}/vulnerabilities`),
   diffSnapshots: (baseId: string, targetId: string) =>
     apiFetch<{
       added: Array<{ name: string; version: string | null }>;
@@ -101,6 +193,8 @@ export const dtmApi = {
         targetVersion ? `?target_version=${encodeURIComponent(targetVersion)}` : ""
       }`
     ),
+
+  // Scenarios, Sandbox Simulation, AI Investigation, Reports & Approvals
   listScenarios: (repoId: string) =>
     apiFetch<ScenarioDetail[]>(`/repositories/${repoId}/scenarios`),
   createScenario: (
@@ -118,7 +212,7 @@ export const dtmApi = {
     }),
   getScenario: (scenarioId: string) => apiFetch<ScenarioDetail>(`/scenarios/${scenarioId}`),
   runScenario: (scenarioId: string) =>
-    apiFetch<{ job_id: string }>(`/scenarios/${scenarioId}/run`, {
+    apiFetch<{ job_id: string; status?: string }>(`/scenarios/${scenarioId}/run`, {
       method: "POST",
       body: JSON.stringify({ run_baseline: true, enable_llm_investigation: true }),
     }),
@@ -137,6 +231,16 @@ export const dtmApi = {
     apiFetch<RecommendationDTO[]>(`/scenarios/${scenarioId}/recommendations`),
   getScenarioReport: (scenarioId: string) =>
     apiFetch<{ markdown: string; payload_hash: string }>(`/scenarios/${scenarioId}/report`),
+  investigateScenario: (scenarioId: string) =>
+    apiFetch<{
+      root_cause_summary: string;
+      claims: Array<{ statement: string; cited_evidence_ids: string[]; confidence_note: string }>;
+      suggested_next_steps: string[];
+      limitations_and_uncertainty: string;
+      fallback: boolean;
+      provider?: string;
+      model?: string;
+    }>(`/scenarios/${scenarioId}/investigate`, { method: "POST" }),
   compareScenarios: (scenarioIds: string[]) =>
     apiFetch<{
       scenarios: Array<{

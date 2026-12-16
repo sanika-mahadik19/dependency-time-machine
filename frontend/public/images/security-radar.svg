@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 200" fill="none">
+  <rect x="12" y="12" width="296" height="176" rx="18" fill="#0F172A" stroke="#1E293B" stroke-width="2"/>
+  <circle cx="112" cy="100" r="64" stroke="#1E293B" stroke-width="1.5"/>
+  <circle cx="112" cy="100" r="44" stroke="#334155" stroke-width="1.5" stroke-dasharray="4 4"/>
+  <circle cx="112" cy="100" r="24" fill="#10B981" fill-opacity="0.12" stroke="#10B981" stroke-width="2"/>
+  <path d="M112 100L154 58" stroke="#38BDF8" stroke-width="2.5" stroke-linecap="round"/>
+  <circle cx="144" cy="74" r="6" fill="#F43F5E"/>
+  <circle cx="84" cy="126" r="5" fill="#F59E0B"/>
+  <rect x="194" y="54" width="94" height="24" rx="6" fill="#4C0519" stroke="#F43F5E"/>
+  <text x="206" y="70" fill="#FECDD3" font-family="ui-monospace, monospace" font-size="11">CRITICAL CVE</text>
+  <rect x="194" y="90" width="94" height="24" rx="6" fill="#451A03" stroke="#F59E0B"/>
+  <text x="206" y="106" fill="#FDE68A" font-family="ui-monospace, monospace" font-size="11">OSV ADVISORY</text>
+  <rect x="194" y="126" width="94" height="24" rx="6" fill="#064E3B" stroke="#10B981"/>
+  <text x="206" y="142" fill="#A7F3D0" font-family="ui-monospace, monospace" font-size="11">PATCH READY</text>
+</svg>

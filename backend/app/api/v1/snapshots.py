@@ -13,12 +13,18 @@ from app.analyzers.graph_builder import (
     compute_blast_radius,
     diff_snapshot_graphs,
 )
-from app.analyzers.pypi_client import fetch_pypi_package_info
+from app.analyzers.pypi_client import compute_outdated_status, fetch_pypi_package_info
 from app.analyzers.resolver import ResolutionResult, ResolvedPackage
+from app.core.deps import (
+    get_current_user,
+    require_repository_access,
+    require_snapshot_access,
+)
 from app.db.session import get_db
 from app.models.analysis import ApiUsage, VulnerabilityRecord
+from app.models.auth import User
 from app.models.graph import DependencyEdge, PackageNode
-from app.models.repository import Snapshot
+from app.models.repository import Repository, Snapshot
 from app.schemas.common import PaginatedResponse
 from app.schemas.repository import SnapshotSummary
 from app.schemas.snapshot import (
@@ -34,6 +40,100 @@ from app.schemas.snapshot import (
 router = APIRouter()
 
 
+@router.get("/vulnerabilities")
+def list_portfolio_vulnerabilities(
+    severity: str | None = Query(None),
+    repo_id: UUID | None = Query(None),
+    search: str | None = Query(None),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """List vulnerability alerts across latest snapshots of the user's repositories."""
+    repo_stmt = select(Repository)
+    if current_user.role != "admin":
+        repo_stmt = repo_stmt.where(Repository.owner_id == current_user.id)
+    if repo_id is not None:
+        repo_stmt = repo_stmt.where(Repository.id == repo_id)
+    repos = db.scalars(repo_stmt.order_by(Repository.created_at.desc())).all()
+    if not repos:
+        return []
+    repo_ids = [r.id for r in repos]
+    repo_map = {r.id: r for r in repos}
+
+    snapshots = db.scalars(
+        select(Snapshot)
+        .where(Snapshot.repository_id.in_(repo_ids))
+        .order_by(Snapshot.created_at.desc())
+    ).all()
+    latest_snap_by_repo: dict[UUID, Snapshot] = {}
+    for snap in snapshots:
+        if snap.repository_id not in latest_snap_by_repo:
+            latest_snap_by_repo[snap.repository_id] = snap
+    latest_snaps = list(latest_snap_by_repo.values())
+    if not latest_snaps:
+        return []
+    snap_by_id = {s.id: s for s in latest_snaps}
+
+    nodes = db.scalars(
+        select(PackageNode).where(PackageNode.snapshot_id.in_([s.id for s in latest_snaps]))
+    ).all()
+    if not nodes:
+        return []
+    node_by_id = {n.id: n for n in nodes}
+
+    vulns = db.scalars(
+        select(VulnerabilityRecord)
+        .where(VulnerabilityRecord.package_node_id.in_([n.id for n in nodes]))
+        .order_by(VulnerabilityRecord.retrieved_at.desc())
+    ).all()
+
+    items: list[dict] = []
+    severity_filter = severity.strip().lower() if severity else None
+    search_filter = search.strip().lower() if search else None
+    for v in vulns:
+        sev = (v.severity.value if hasattr(v.severity, "value") else str(v.severity)).lower()
+        if severity_filter and sev != severity_filter:
+            continue
+        node = node_by_id.get(v.package_node_id) if v.package_node_id else None
+        snap = snap_by_id.get(node.snapshot_id) if node else None
+        repo = repo_map.get(snap.repository_id) if snap else None
+        if search_filter:
+            haystack = " ".join(
+                [
+                    v.package_name or "",
+                    v.advisory_id or "",
+                    v.summary or "",
+                    repo.name if repo else "",
+                ]
+            ).lower()
+            if search_filter not in haystack:
+                continue
+        latest_ver, is_outdated = compute_outdated_status(
+            node.resolved_version if node else None,
+            node.pypi_metadata if node else None,
+        )
+        items.append(
+            {
+                "id": str(v.id),
+                "package_name": v.package_name,
+                "resolved_version": node.resolved_version if node else None,
+                "latest_version": latest_ver,
+                "is_outdated": is_outdated,
+                "advisory_id": v.advisory_id,
+                "aliases": v.aliases,
+                "severity": sev,
+                "cvss_score": float(v.cvss_score) if v.cvss_score is not None else None,
+                "fixed_versions": v.fixed_versions,
+                "summary": v.summary,
+                "retrieved_at": v.retrieved_at.isoformat(),
+                "snapshot_id": str(snap.id) if snap else None,
+                "repository_id": str(repo.id) if repo else None,
+                "repository_name": repo.name if repo else "",
+            }
+        )
+    return items
+
+
 @router.get(
     "/repositories/{repo_id}/snapshots",
     response_model=PaginatedResponse[SnapshotSummary],
@@ -42,8 +142,10 @@ def list_snapshots(
     repo_id: UUID,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> PaginatedResponse[SnapshotSummary]:
+    require_repository_access(db, repo_id, current_user)
     total = (
         db.scalar(
             select(func.count()).select_from(Snapshot).where(Snapshot.repository_id == repo_id)
@@ -69,12 +171,11 @@ def list_snapshots(
 def diff_snapshots(
     base_snapshot_id: UUID,
     target_snapshot_id: UUID,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SnapshotDiffResponse:
-    base_snap = db.get(Snapshot, base_snapshot_id)
-    target_snap = db.get(Snapshot, target_snapshot_id)
-    if base_snap is None or target_snap is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot not found")
+    require_snapshot_access(db, base_snapshot_id, current_user)
+    require_snapshot_access(db, target_snapshot_id, current_user)
 
     def _load(snap_id: UUID) -> tuple[dict[str, dict], set[tuple[str | None, str, str]]]:
         nodes = db.scalars(select(PackageNode).where(PackageNode.snapshot_id == snap_id)).all()
@@ -113,11 +214,10 @@ def get_snapshot_graph(
     depth: int | None = Query(None, ge=1, le=10),
     package: str | None = Query(None),
     include_vulns: bool = Query(True),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> GraphResponse:
-    snap = db.get(Snapshot, snapshot_id)
-    if snap is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot not found")
+    snap = require_snapshot_access(db, snapshot_id, current_user)
 
     nodes = db.scalars(select(PackageNode).where(PackageNode.snapshot_id == snapshot_id)).all()
     if depth is not None:
@@ -156,21 +256,25 @@ def get_snapshot_graph(
         and (e.parent_node_id is None or e.parent_node_id in node_ids)
     ]
 
-    node_dtos = [
-        PackageNodeDTO(
-            id=n.id,
-            name=n.name,
-            ecosystem=n.ecosystem,
-            specifier=n.specifier,
-            resolved_version=n.resolved_version,
-            is_direct=n.is_direct,
-            depth=n.depth,
-            pypi_metadata=n.pypi_metadata,
-            source=n.source,
-            vulnerability_count=vuln_counts.get(n.id, 0),
+    node_dtos = []
+    for n in nodes:
+        latest_ver, is_outdated = compute_outdated_status(n.resolved_version, n.pypi_metadata)
+        node_dtos.append(
+            PackageNodeDTO(
+                id=n.id,
+                name=n.name,
+                ecosystem=n.ecosystem,
+                specifier=n.specifier,
+                resolved_version=n.resolved_version,
+                is_direct=n.is_direct,
+                depth=n.depth,
+                pypi_metadata=n.pypi_metadata,
+                source=n.source,
+                vulnerability_count=vuln_counts.get(n.id, 0),
+                latest_version=latest_ver,
+                is_outdated=is_outdated,
+            )
         )
-        for n in nodes
-    ]
 
     return GraphResponse(
         snapshot_id=snapshot_id,
@@ -185,13 +289,46 @@ def get_snapshot_graph(
 def list_snapshot_usages(
     snapshot_id: UUID,
     package_name: str | None = Query(None),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[ApiUsageDTO]:
+    require_snapshot_access(db, snapshot_id, current_user)
     stmt = select(ApiUsage).where(ApiUsage.snapshot_id == snapshot_id)
     if package_name:
         stmt = stmt.where(ApiUsage.package_name == canonicalize_name(package_name))
     rows = db.scalars(stmt.order_by(ApiUsage.file_path, ApiUsage.line_number)).all()
     return [ApiUsageDTO.model_validate(r) for r in rows]
+
+
+@router.get("/snapshots/{snapshot_id}/vulnerabilities", response_model=list[VulnerabilityDTO])
+def list_snapshot_vulnerabilities(
+    snapshot_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[VulnerabilityDTO]:
+    require_snapshot_access(db, snapshot_id, current_user)
+    node_ids = db.scalars(select(PackageNode.id).where(PackageNode.snapshot_id == snapshot_id)).all()
+    if not node_ids:
+        return []
+    vulns = db.scalars(
+        select(VulnerabilityRecord)
+        .where(VulnerabilityRecord.package_node_id.in_(node_ids))
+        .order_by(VulnerabilityRecord.package_name, VulnerabilityRecord.advisory_id)
+    ).all()
+    return [
+        VulnerabilityDTO(
+            id=v.id,
+            package_name=v.package_name,
+            advisory_id=v.advisory_id,
+            aliases=v.aliases,
+            severity=v.severity.value if hasattr(v.severity, "value") else str(v.severity),
+            cvss_score=float(v.cvss_score) if v.cvss_score is not None else None,
+            fixed_versions=v.fixed_versions,
+            summary=v.summary,
+            retrieved_at=v.retrieved_at,
+        )
+        for v in vulns
+    ]
 
 
 @router.get(
@@ -202,11 +339,10 @@ def compare_package_versions(
     snapshot_id: UUID,
     package_name: str,
     target_version: str | None = Query(None),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> PackageVersionComparison:
-    snap = db.get(Snapshot, snapshot_id)
-    if snap is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Snapshot not found")
+    require_snapshot_access(db, snapshot_id, current_user)
 
     norm_pkg = canonicalize_name(package_name)
     nodes = db.scalars(select(PackageNode).where(PackageNode.snapshot_id == snapshot_id)).all()

@@ -4,12 +4,18 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
+from app.core.deps import (
+    get_current_user,
+    require_repository_access,
+    require_scenario_access,
+)
 from app.db.session import get_db
 from app.models.analysis import Finding
+from app.models.auth import User
 from app.models.governance import Approval, AuditLog, Job
 from app.models.repository import EvidenceType, Repository, Severity
 from app.models.simulation import Recommendation, TestRun, UpgradeScenario
@@ -25,6 +31,7 @@ from app.schemas.scenario import (
 from app.services.scenario_service import (
     build_partitioned_report,
     create_upgrade_scenario,
+    investigate_scenario_sync,
     record_approval,
 )
 from app.workers.celery_app import is_broker_reachable
@@ -47,6 +54,7 @@ class ApprovalDecisionRequest(BaseModel):
 def _reviewer_identity(
     x_dtm_reviewer: str | None = Header(default=None),
 ) -> str:
+    """Validate explicit reviewer allowlist header when used by non-session callers."""
     settings = get_settings()
     actor = (x_dtm_reviewer or "").strip()
     allowlist = {value.strip() for value in settings.approval_reviewer_allowlist if value.strip()}
@@ -65,6 +73,228 @@ def _reviewer_identity(
     return actor
 
 
+def _require_reviewer_role(current_user: User) -> str:
+    if current_user.role == "viewer":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Viewer accounts cannot submit approval decisions.",
+        )
+    return current_user.email
+
+
+def _user_repos(db: Session, current_user: User) -> dict[UUID, Repository]:
+    stmt = select(Repository)
+    if current_user.role != "admin":
+        stmt = stmt.where(Repository.owner_id == current_user.id)
+    repos = db.scalars(stmt.order_by(Repository.created_at.desc())).all()
+    return {r.id: r for r in repos}
+
+
+@router.get("/scenarios")
+def list_portfolio_scenarios(
+    repo_id: UUID | None = Query(None),
+    status_filter: str | None = Query(None, alias="status"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """List upgrade scenarios across all repositories owned by the authenticated user."""
+    repo_map = _user_repos(db, current_user)
+    if not repo_map:
+        return []
+    target_repo_ids = [repo_id] if repo_id and repo_id in repo_map else list(repo_map.keys())
+    if repo_id and repo_id not in repo_map:
+        require_repository_access(db, repo_id, current_user)
+
+    scenarios = db.scalars(
+        select(UpgradeScenario)
+        .where(UpgradeScenario.repository_id.in_(target_repo_ids))
+        .order_by(UpgradeScenario.created_at.desc())
+    ).all()
+    if not scenarios:
+        return []
+
+    scenario_ids = [s.id for s in scenarios]
+    finding_counts = {
+        sid: int(cnt)
+        for sid, cnt in db.execute(
+            select(Finding.scenario_id, func.count())
+            .where(Finding.scenario_id.in_(scenario_ids))
+            .group_by(Finding.scenario_id)
+        ).all()
+    }
+    latest_approvals: dict[UUID, Approval] = {}
+    for app_row in db.scalars(
+        select(Approval)
+        .where(Approval.scenario_id.in_(scenario_ids))
+        .order_by(Approval.approved_at.desc())
+    ).all():
+        if app_row.scenario_id not in latest_approvals:
+            latest_approvals[app_row.scenario_id] = app_row
+
+    items: list[dict] = []
+    wanted_status = status_filter.strip().lower() if status_filter else None
+    for s in scenarios:
+        st_val = s.status.value if hasattr(s.status, "value") else str(s.status)
+        if wanted_status and st_val.lower() != wanted_status:
+            continue
+        repo = repo_map.get(s.repository_id)
+        latest_app = latest_approvals.get(s.id)
+        items.append(
+            {
+                "id": str(s.id),
+                "repository_id": str(s.repository_id),
+                "repository_name": repo.name if repo else "",
+                "base_snapshot_id": str(s.base_snapshot_id),
+                "name": s.name,
+                "status": st_val,
+                "target_packages": s.target_packages,
+                "static_risk_level": s.static_risk_level.value if s.static_risk_level else None,
+                "static_risk_score": s.static_risk_score,
+                "observed_risk_level": s.observed_risk_level.value if s.observed_risk_level else None,
+                "findings_count": finding_counts.get(s.id, 0),
+                "approval_status": latest_app.status if latest_app else "pending",
+                "created_at": s.created_at.isoformat(),
+                "completed_at": s.completed_at.isoformat() if s.completed_at else None,
+            }
+        )
+    return items
+
+
+@router.get("/reports")
+def list_portfolio_reports(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """List partitioned evidence reports across the user's upgrade scenarios."""
+    repo_map = _user_repos(db, current_user)
+    if not repo_map:
+        return []
+    scenarios = db.scalars(
+        select(UpgradeScenario)
+        .where(UpgradeScenario.repository_id.in_(list(repo_map.keys())))
+        .order_by(UpgradeScenario.created_at.desc())
+    ).all()
+    if not scenarios:
+        return []
+    scenario_ids = [s.id for s in scenarios]
+    runs = db.scalars(select(TestRun).where(TestRun.scenario_id.in_(scenario_ids))).all()
+    runs_by_sc: dict[UUID, list[TestRun]] = {}
+    for run in runs:
+        runs_by_sc.setdefault(run.scenario_id, []).append(run)
+    approvals = db.scalars(
+        select(Approval)
+        .where(Approval.scenario_id.in_(scenario_ids))
+        .order_by(Approval.approved_at.desc())
+    ).all()
+    latest_app: dict[UUID, Approval] = {}
+    for a in approvals:
+        if a.scenario_id not in latest_app:
+            latest_app[a.scenario_id] = a
+
+    out: list[dict] = []
+    for s in scenarios:
+        repo = repo_map.get(s.repository_id)
+        sc_runs = {r.run_role: r for r in runs_by_sc.get(s.id, [])}
+        upg = sc_runs.get("upgraded")
+        base = sc_runs.get("baseline")
+        app_row = latest_app.get(s.id)
+        out.append(
+            {
+                "scenario_id": str(s.id),
+                "repository_id": str(s.repository_id),
+                "repository_name": repo.name if repo else "",
+                "scenario_name": s.name,
+                "status": s.status.value if hasattr(s.status, "value") else str(s.status),
+                "target_packages": s.target_packages,
+                "static_risk_level": s.static_risk_level.value if s.static_risk_level else None,
+                "static_risk_score": s.static_risk_score,
+                "observed_risk_level": s.observed_risk_level.value if s.observed_risk_level else None,
+                "baseline_passed": base.passed_count if base else None,
+                "baseline_failed": base.failed_count if base else None,
+                "upgraded_passed": upg.passed_count if upg else None,
+                "upgraded_failed": upg.failed_count if upg else None,
+                "approval_status": app_row.status if app_row else "pending",
+                "approved_by": app_row.approved_by if app_row else None,
+                "created_at": s.created_at.isoformat(),
+            }
+        )
+    return out
+
+
+@router.get("/approvals")
+def list_portfolio_approvals(
+    status_filter: str | None = Query(None, alias="status"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """List governance approval decisions and pending scenarios across user repositories."""
+    repo_map = _user_repos(db, current_user)
+    if not repo_map:
+        return {"pending_scenarios": [], "decisions": []}
+    scenarios = db.scalars(
+        select(UpgradeScenario)
+        .where(UpgradeScenario.repository_id.in_(list(repo_map.keys())))
+        .order_by(UpgradeScenario.created_at.desc())
+    ).all()
+    sc_map = {s.id: s for s in scenarios}
+    if not sc_map:
+        return {"pending_scenarios": [], "decisions": []}
+
+    decisions = db.scalars(
+        select(Approval)
+        .where(Approval.scenario_id.in_(list(sc_map.keys())))
+        .order_by(Approval.approved_at.desc())
+    ).all()
+    decided_sc_ids = {d.scenario_id for d in decisions}
+
+    wanted_status = status_filter.strip().lower() if status_filter else None
+    pending_scenarios = []
+    for s in scenarios:
+        st_val = s.status.value if hasattr(s.status, "value") else str(s.status)
+        if s.id not in decided_sc_ids and st_val in {"completed", "pending"}:
+            if wanted_status and wanted_status != "pending":
+                continue
+            repo = repo_map.get(s.repository_id)
+            pending_scenarios.append(
+                {
+                    "scenario_id": str(s.id),
+                    "repository_id": str(s.repository_id),
+                    "repository_name": repo.name if repo else "",
+                    "scenario_name": s.name,
+                    "status": st_val,
+                    "static_risk_level": s.static_risk_level.value if s.static_risk_level else None,
+                    "observed_risk_level": s.observed_risk_level.value if s.observed_risk_level else None,
+                    "created_at": s.created_at.isoformat(),
+                }
+            )
+
+    decision_items = []
+    for d in decisions:
+        if wanted_status and d.status.lower() != wanted_status:
+            continue
+        sc = sc_map.get(d.scenario_id)
+        repo = repo_map.get(sc.repository_id) if sc else None
+        decision_items.append(
+            {
+                "id": str(d.id),
+                "scenario_id": str(d.scenario_id),
+                "scenario_name": sc.name if sc else "",
+                "repository_id": str(repo.id) if repo else None,
+                "repository_name": repo.name if repo else "",
+                "action": d.action,
+                "target_ref": d.target_ref,
+                "status": d.status,
+                "approved_by": d.approved_by,
+                "reviewer_comment": d.reviewer_comment,
+                "approved_at": d.approved_at.isoformat(),
+            }
+        )
+    return {
+        "pending_scenarios": pending_scenarios,
+        "decisions": decision_items,
+    }
+
+
 @router.post(
     "/repositories/{repo_id}/scenarios",
     response_model=ScenarioDetail,
@@ -73,11 +303,10 @@ def _reviewer_identity(
 def create_scenario(
     repo_id: UUID,
     payload: ScenarioCreateRequest,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ScenarioDetail:
-    repo = db.get(Repository, repo_id)
-    if repo is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repository not found")
+    repo = require_repository_access(db, repo_id, current_user)
     scenario = create_upgrade_scenario(
         db,
         repo=repo,
@@ -85,13 +314,18 @@ def create_scenario(
         name=payload.name,
         target_packages=payload.target_packages,
         test_selection_mode=payload.test_selection_mode,
-        allow_network=False,
+        allow_network=get_settings().app_env != "test",
     )
     return ScenarioDetail.model_validate(scenario)
 
 
 @router.get("/repositories/{repo_id}/scenarios", response_model=list[ScenarioSummary])
-def list_scenarios(repo_id: UUID, db: Session = Depends(get_db)) -> list[ScenarioSummary]:
+def list_scenarios(
+    repo_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ScenarioSummary]:
+    require_repository_access(db, repo_id, current_user)
     rows = db.scalars(
         select(UpgradeScenario)
         .where(UpgradeScenario.repository_id == repo_id)
@@ -103,6 +337,7 @@ def list_scenarios(repo_id: UUID, db: Session = Depends(get_db)) -> list[Scenari
 @router.get("/scenarios/compare")
 def compare_scenarios(
     scenario_ids: str = Query(..., description="Comma-separated scenario UUIDs"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
     ids = [UUID(s.strip()) for s in scenario_ids.split(",") if s.strip()]
@@ -110,9 +345,7 @@ def compare_scenarios(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No scenario_ids provided")
     items = []
     for sid in ids:
-        sc = db.get(UpgradeScenario, sid)
-        if sc is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Scenario {sid} not found")
+        sc = require_scenario_access(db, sid, current_user)
         runs = db.scalars(select(TestRun).where(TestRun.scenario_id == sid)).all()
         items.append(
             {
@@ -133,10 +366,12 @@ def compare_scenarios(
 
 
 @router.get("/scenarios/{scenario_id}", response_model=ScenarioDetail)
-def get_scenario(scenario_id: UUID, db: Session = Depends(get_db)) -> ScenarioDetail:
-    sc = db.get(UpgradeScenario, scenario_id)
-    if sc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scenario not found")
+def get_scenario(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ScenarioDetail:
+    sc = require_scenario_access(db, scenario_id, current_user)
     return ScenarioDetail.model_validate(sc)
 
 
@@ -148,11 +383,10 @@ def get_scenario(scenario_id: UUID, db: Session = Depends(get_db)) -> ScenarioDe
 def run_scenario(
     scenario_id: UUID,
     payload: ScenarioRunRequest,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> JobAcceptedResponse:
-    sc = db.get(UpgradeScenario, scenario_id)
-    if sc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scenario not found")
+    sc = require_scenario_access(db, scenario_id, current_user)
     job = Job(
         job_type="simulate",
         repository_id=sc.repository_id,
@@ -188,11 +422,24 @@ def run_scenario(
     return JobAcceptedResponse(job_id=job.id, status="queued", poll_url=f"/api/v1/jobs/{job.id}")
 
 
+@router.post("/scenarios/{scenario_id}/investigate")
+def investigate_scenario(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Run or refresh grounded AI/fallback investigation on persisted scenario evidence."""
+    sc = require_scenario_access(db, scenario_id, current_user)
+    return investigate_scenario_sync(db, sc)
+
+
 @router.get("/scenarios/{scenario_id}/test-runs")
-def get_scenario_test_runs(scenario_id: UUID, db: Session = Depends(get_db)) -> dict:
-    sc = db.get(UpgradeScenario, scenario_id)
-    if sc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scenario not found")
+def get_scenario_test_runs(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    require_scenario_access(db, scenario_id, current_user)
     runs = db.scalars(select(TestRun).where(TestRun.scenario_id == scenario_id)).all()
     by_role = {r.run_role: r for r in runs}
     base = by_role.get("baseline")
@@ -235,8 +482,10 @@ def list_scenario_findings(
     evidence_type: EvidenceType | None = Query(None),
     severity: Severity | None = Query(None),
     category: str | None = Query(None),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[FindingDTO]:
+    require_scenario_access(db, scenario_id, current_user)
     stmt = select(Finding).where(Finding.scenario_id == scenario_id)
     if evidence_type is not None:
         stmt = stmt.where(Finding.evidence_type == evidence_type)
@@ -249,7 +498,12 @@ def list_scenario_findings(
 
 
 @router.get("/scenarios/{scenario_id}/recommendations")
-def list_scenario_recommendations(scenario_id: UUID, db: Session = Depends(get_db)) -> list[dict]:
+def list_scenario_recommendations(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_scenario_access(db, scenario_id, current_user)
     rows = db.scalars(
         select(Recommendation)
         .where(Recommendation.scenario_id == scenario_id)
@@ -274,11 +528,10 @@ def list_scenario_recommendations(scenario_id: UUID, db: Session = Depends(get_d
 def export_scenario_report(
     scenario_id: UUID,
     format: str = Query("json", pattern="^(json|markdown)$"),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    sc = db.get(UpgradeScenario, scenario_id)
-    if sc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scenario not found")
+    sc = require_scenario_access(db, scenario_id, current_user)
     report = build_partitioned_report(db, sc)
     if format == "markdown":
         return {"scenario_id": str(sc.id), "markdown": report["markdown"], "payload_hash": report["payload_hash"]}
@@ -289,12 +542,11 @@ def export_scenario_report(
 def create_scenario_approval(
     scenario_id: UUID,
     payload: ApprovalCreateRequest,
-    reviewer: str = Depends(_reviewer_identity),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    sc = db.get(UpgradeScenario, scenario_id)
-    if sc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scenario not found")
+    sc = require_scenario_access(db, scenario_id, current_user)
+    reviewer = _require_reviewer_role(current_user)
     report = build_partitioned_report(db, sc)
     approval = record_approval(
         db,
@@ -302,6 +554,7 @@ def create_scenario_approval(
         action=payload.action,
         target_ref=payload.target_ref,
         approved_by=reviewer,
+        reviewer_user_id=current_user.id,
         payload_preview=report["markdown"],
         confirm_payload_hash=payload.confirm_payload_hash,
         approval_status="approved",
@@ -321,7 +574,12 @@ def create_scenario_approval(
 
 
 @router.get("/scenarios/{scenario_id}/approvals")
-def list_scenario_approvals(scenario_id: UUID, db: Session = Depends(get_db)) -> list[dict]:
+def list_scenario_approvals(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_scenario_access(db, scenario_id, current_user)
     rows = db.scalars(
         select(Approval)
         .where(Approval.scenario_id == scenario_id)
@@ -347,12 +605,11 @@ def list_scenario_approvals(scenario_id: UUID, db: Session = Depends(get_db)) ->
 def reject_scenario_approval(
     scenario_id: UUID,
     payload: ApprovalDecisionRequest,
-    reviewer: str = Depends(_reviewer_identity),
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    sc = db.get(UpgradeScenario, scenario_id)
-    if sc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scenario not found")
+    sc = require_scenario_access(db, scenario_id, current_user)
+    reviewer = _require_reviewer_role(current_user)
     approval = Approval(
         scenario_id=sc.id,
         action="reject",
@@ -360,6 +617,7 @@ def reject_scenario_approval(
         payload_hash="",
         payload_preview="",
         approved_by=reviewer,
+        reviewer_user_id=current_user.id,
         status="rejected",
         reviewer_comment=payload.reviewer_comment,
     )
@@ -386,10 +644,12 @@ def reject_scenario_approval(
 
 
 @router.get("/scenarios/{scenario_id}/audit")
-def list_scenario_audit(scenario_id: UUID, db: Session = Depends(get_db)) -> list[dict]:
-    sc = db.get(UpgradeScenario, scenario_id)
-    if sc is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scenario not found")
+def list_scenario_audit(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    require_scenario_access(db, scenario_id, current_user)
     approval_ids = db.scalars(
         select(Approval.id).where(Approval.scenario_id == scenario_id)
     ).all()

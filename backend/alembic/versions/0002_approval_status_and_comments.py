@@ -7,8 +7,8 @@ Revises: 0001_initial_schema
 from __future__ import annotations
 
 import sqlalchemy as sa
-from alembic import op
 
+from alembic import op
 
 revision = "0002_approval_status"
 down_revision = "0001_initial_schema"

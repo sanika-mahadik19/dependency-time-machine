@@ -43,16 +43,24 @@ class Settings(BaseSettings):
     llm_provider: str = "none"
     llm_model: str = "gemini-2.5-flash"
     llm_api_key: str = ""
+    openai_api_key: str = ""
     llm_timeout_seconds: int = 30
 
     github_app_id: str = ""
     github_webhook_secret: str = ""
     github_private_key_path: str = ""
+    github_token: str = Field(default="", repr=False)
     approval_reviewer_allowlist: list[str] = Field(
         default_factory=lambda: ["local-reviewer"]
     )
+    session_cookie_name: str = "dtm_session"
+    session_ttl_hours: int = 72
+    cookie_secure: bool = False
+    cookie_samesite: Literal["lax", "strict", "none"] = "lax"
 
     def model_post_init(self, __context: object) -> None:
+        if not self.llm_api_key and self.openai_api_key:
+            self.llm_api_key = self.openai_api_key
         project_root = Path(__file__).resolve().parents[2]
         for field_name in ("repo_storage_root", "sandbox_worktree_root"):
             path = getattr(self, field_name)
