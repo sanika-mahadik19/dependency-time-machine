@@ -13,6 +13,7 @@ import type {
   FindingDTO,
   JobStatusResponse,
   RecommendationDTO,
+  ScenarioDependencyDiffResponse,
   ScenarioDetail,
   TestCaseDiffItem,
   TestRunSummary,
@@ -21,6 +22,7 @@ import type {
 export default function ScenarioWorkbenchPage() {
   const { repoId, scenarioId } = useParams<{ repoId: string; scenarioId: string }>();
   const [scenario, setScenario] = useState<ScenarioDetail | null>(null);
+  const [scenarioDiff, setScenarioDiff] = useState<ScenarioDependencyDiffResponse | null>(null);
   const [findings, setFindings] = useState<FindingDTO[]>([]);
   const [recommendations, setRecommendations] = useState<RecommendationDTO[]>([]);
   const [approvals, setApprovals] = useState<ApprovalDTO[]>([]);
@@ -52,8 +54,9 @@ export default function ScenarioWorkbenchPage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [sc, f, td, rep, recs, apps, audits] = await Promise.all([
+      const [sc, scDiff, f, td, rep, recs, apps, audits] = await Promise.all([
         dtmApi.getScenario(scenarioId),
+        dtmApi.getScenarioDiff(scenarioId),
         dtmApi.getScenarioFindings(scenarioId),
         dtmApi.getScenarioTestRuns(scenarioId),
         dtmApi.getScenarioReport(scenarioId),
@@ -62,6 +65,7 @@ export default function ScenarioWorkbenchPage() {
         dtmApi.listScenarioAudit(scenarioId),
       ]);
       setScenario(sc);
+      setScenarioDiff(scDiff);
       setFindings(f);
       setTestDiff(td);
       setReport(rep);
@@ -300,6 +304,89 @@ export default function ScenarioWorkbenchPage() {
         />
       </div>
 
+      {scenarioDiff && (
+        <section className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/50 p-5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-semibold text-white">
+              Proposed Upgrade Resolution &amp; Expected Dependency Tree Changes
+            </h2>
+            <span
+              className={`rounded px-2 py-0.5 text-xs font-semibold ${
+                scenarioDiff.dry_run_success
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : "bg-amber-500/20 text-amber-300"
+              }`}
+            >
+              {scenarioDiff.dry_run_success ? "Dry-Run Resolved Cleanly" : "Conflicts / Incomplete"}
+            </span>
+          </div>
+
+          {scenarioDiff.package_transitions.length > 0 && (
+            <div className="grid gap-3 md:grid-cols-2">
+              {scenarioDiff.package_transitions.map((pt) => (
+                <div
+                  key={pt.package}
+                  className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs"
+                >
+                  <div className="font-mono font-semibold text-sky-300">{pt.package}</div>
+                  <div className="mt-1 text-slate-300">
+                    Current: <code>{pt.current_version || "unpinned"}</code> → Proposed:{" "}
+                    <code>{pt.proposed_version || pt.target_specifier}</code>
+                  </div>
+                  <div className="mt-1 text-slate-400">
+                    Latest PyPI: <code>{pt.latest_pypi_version || "—"}</code>
+                    {pt.is_outdated_in_base ? " • Base snapshot is outdated" : ""}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {scenarioDiff.conflicts.length > 0 && (
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+              <strong>Compatibility / Resolver Conflicts:</strong>{" "}
+              {scenarioDiff.conflicts.join("; ")}
+            </div>
+          )}
+
+          {scenarioDiff.proposed_vulnerabilities.length > 0 && (
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+              <strong>Vulnerabilities in Proposed Version(s):</strong>{" "}
+              {scenarioDiff.proposed_vulnerabilities
+                .map((pv) => `${pv.package_name} (${pv.advisory_id}, ${pv.severity})`)
+                .join("; ")}
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-4 text-xs">
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <div className="text-emerald-400 font-semibold">Added ({scenarioDiff.added.length})</div>
+              <div className="mt-1 font-mono text-slate-300">
+                {scenarioDiff.added.slice(0, 5).map((i) => `${i.name}@${i.new_version}`).join(", ") || "None"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <div className="text-amber-400 font-semibold">Upgraded ({scenarioDiff.upgraded.length})</div>
+              <div className="mt-1 font-mono text-slate-300">
+                {scenarioDiff.upgraded.slice(0, 5).map((i) => `${i.name} ${i.old_version}→${i.new_version}`).join(", ") || "None"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <div className="text-rose-400 font-semibold">Removed ({scenarioDiff.removed.length})</div>
+              <div className="mt-1 font-mono text-slate-300">
+                {scenarioDiff.removed.slice(0, 5).map((i) => i.name).join(", ") || "None"}
+              </div>
+            </div>
+            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+              <div className="text-slate-400 font-semibold">Downgraded ({scenarioDiff.downgraded.length})</div>
+              <div className="mt-1 font-mono text-slate-300">
+                {scenarioDiff.downgraded.slice(0, 5).map((i) => i.name).join(", ") || "None"}
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
       {scenario.static_risk_reasons.length > 0 && (
         <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
           <h2 className="text-sm font-semibold text-white">Pre-Upgrade Risk Rule Breakdown</h2>
@@ -344,6 +431,16 @@ export default function ScenarioWorkbenchPage() {
                   <div className="mt-1 truncate text-slate-500">
                     Image: <code>{run.container_image}</code>
                   </div>
+                  {run.logs_excerpt && (
+                    <details className="mt-2">
+                      <summary className="cursor-pointer text-sky-400 hover:underline">
+                        View sandbox execution output
+                      </summary>
+                      <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap rounded bg-slate-950 p-2 font-mono text-[11px] text-slate-300">
+                        {run.logs_excerpt}
+                      </pre>
+                    </details>
+                  )}
                 </div>
               ) : null
             )}

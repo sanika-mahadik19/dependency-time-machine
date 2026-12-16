@@ -3,21 +3,23 @@ import type {
   AuditLogDTO,
   DashboardSummary,
   FindingDTO,
+  GeneratedReportRecord,
   GraphResponse,
   JobStatusResponse,
   PackageVersionComparison,
   PortfolioApprovalsResponse,
   PortfolioReport,
   PortfolioScenario,
-  PortfolioVulnerability,
   RecommendationDTO,
   RepositoryDetail,
   RepositorySummary,
+  ScenarioDependencyDiffResponse,
   ScenarioDetail,
   SnapshotSummary,
   TestCaseDiffItem,
   TestRunSummary,
   UserProfile,
+  VulnerabilitiesPortfolioResponse,
 } from "./types";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || "/api/v1";
@@ -96,18 +98,25 @@ export const dtmApi = {
     }),
 
   // Dashboard & Portfolio views
-  getDashboardSummary: () => apiFetch<DashboardSummary>("/dashboard/summary"),
+  getDashboardSummary: (repoId?: string) =>
+    apiFetch<DashboardSummary>(
+      `/dashboard/summary${repoId ? `?repo_id=${encodeURIComponent(repoId)}` : ""}`
+    ),
   listPortfolioVulnerabilities: (params?: {
     severity?: string;
     repo_id?: string;
     search?: string;
+    sort_by?: "severity" | "package_name" | "risk";
+    sort_dir?: "asc" | "desc";
   }) => {
     const qs = new URLSearchParams();
     if (params?.severity) qs.set("severity", params.severity);
     if (params?.repo_id) qs.set("repo_id", params.repo_id);
     if (params?.search) qs.set("search", params.search);
+    if (params?.sort_by) qs.set("sort_by", params.sort_by);
+    if (params?.sort_dir) qs.set("sort_dir", params.sort_dir);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return apiFetch<PortfolioVulnerability[]>(`/vulnerabilities${suffix}`);
+    return apiFetch<VulnerabilitiesPortfolioResponse>(`/vulnerabilities${suffix}`);
   },
   listPortfolioScenarios: (params?: { repo_id?: string; status?: string }) => {
     const qs = new URLSearchParams();
@@ -117,6 +126,12 @@ export const dtmApi = {
     return apiFetch<PortfolioScenario[]>(`/scenarios${suffix}`);
   },
   listPortfolioReports: () => apiFetch<PortfolioReport[]>("/reports"),
+  generateReport: (payload: { report_type: "repository" | "portfolio"; repository_id?: string }) =>
+    apiFetch<GeneratedReportRecord>("/reports/generate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  listGeneratedReportsHistory: () => apiFetch<GeneratedReportRecord[]>("/reports/history"),
   listPortfolioApprovals: (statusFilter?: string) =>
     apiFetch<PortfolioApprovalsResponse>(
       `/approvals${statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : ""}`
@@ -181,12 +196,16 @@ export const dtmApi = {
     >(`/snapshots/${snapshotId}/vulnerabilities`),
   diffSnapshots: (baseId: string, targetId: string) =>
     apiFetch<{
-      added: Array<{ name: string; version: string | null }>;
-      removed: Array<{ name: string; version: string | null }>;
-      upgraded: Array<{ name: string; from_version: string; to_version: string }>;
-      downgraded: Array<{ name: string; from_version: string; to_version: string }>;
+      added: Array<{ name: string; version: string | null; is_direct?: boolean; advisories?: string[] }>;
+      removed: Array<{ name: string; version: string | null; is_direct?: boolean; advisories?: string[] }>;
+      upgraded: Array<{ name: string; from_version: string; to_version: string; is_direct?: boolean; advisories?: string[] }>;
+      downgraded: Array<{ name: string; from_version: string; to_version: string; is_direct?: boolean; advisories?: string[] }>;
+      unchanged: Array<{ name: string; version: string | null; is_direct?: boolean; advisories?: string[] }>;
       unchanged_count: number;
+      identical: boolean;
     }>(`/snapshots/diff?base_snapshot_id=${baseId}&target_snapshot_id=${targetId}`),
+  getScenarioDiff: (scenarioId: string) =>
+    apiFetch<ScenarioDependencyDiffResponse>(`/scenarios/${scenarioId}/diff`),
   comparePackageVersions: (snapshotId: string, pkg: string, targetVersion?: string) =>
     apiFetch<PackageVersionComparison>(
       `/snapshots/${snapshotId}/packages/${encodeURIComponent(pkg)}/versions${

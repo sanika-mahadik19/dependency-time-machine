@@ -319,6 +319,7 @@ def create_repository_record(
         current_step="queued",
     )
     db.add(repo)
+    db.flush()  # Insert the repository before inserting its dependent job.
     db.add(job)
     db.commit()
     db.refresh(repo)

@@ -75,10 +75,20 @@ export interface GraphResponse {
   stats: Record<string, unknown>;
 }
 
+export interface DashboardRiskPackage {
+  name: string;
+  version: string | null;
+  repository_name: string;
+  risk_level: RiskLevel;
+  advisory_ids: string[];
+}
+
 export interface DashboardSummary {
   repository_count: number;
   snapshot_count: number;
   total_dependencies: number;
+  direct_dependencies: number;
+  transitive_dependencies: number;
   vulnerable_dependencies: number;
   critical_high_vulnerabilities: number;
   outdated_dependencies: number;
@@ -87,12 +97,24 @@ export interface DashboardSummary {
   pending_approvals: number;
   vulnerability_count: number;
   failed_jobs: number;
+  osv_scan_status: "complete" | "incomplete" | "not_requested";
   risk_distribution: {
     critical: number;
     high: number;
     medium: number;
     low: number;
     unknown: number;
+  };
+  risk_breakdown: {
+    denominator: number;
+    denominator_label: string;
+    safe_count: number;
+    categories: {
+      critical: { count: number; percentage: number; packages: DashboardRiskPackage[] };
+      high: { count: number; percentage: number; packages: DashboardRiskPackage[] };
+      medium: { count: number; percentage: number; packages: DashboardRiskPackage[] };
+      low: { count: number; percentage: number; packages: DashboardRiskPackage[] };
+    };
   };
   recent_scenarios: Array<{
     id: string;
@@ -125,6 +147,19 @@ export interface DashboardSummary {
     repository_name: string;
     summary: string;
   }>;
+  recent_jobs: Array<{
+    id: string;
+    job_type: string;
+    repository_id: string | null;
+    repository_name: string;
+    scenario_id: string | null;
+    status: "queued" | "running" | "completed" | "failed";
+    progress_pct: number;
+    current_step: string | null;
+    error_message: string | null;
+    created_at: string;
+    finished_at: string | null;
+  }>;
   dependency_trends: Array<{
     label: string;
     node_count: number;
@@ -143,13 +178,30 @@ export interface PortfolioVulnerability {
   advisory_id: string;
   aliases: string[];
   severity: Severity;
+  risk_category: string;
   cvss_score: number | null;
+  affected_ranges: Array<{
+    type?: string;
+    events?: Array<Record<string, string>>;
+  }>;
   fixed_versions: string[];
   summary: string;
+  references: Array<{ label: string; url: string }>;
   retrieved_at: string;
   snapshot_id: string | null;
+  snapshot_commit_sha: string | null;
   repository_id: string | null;
   repository_name: string;
+}
+
+export interface VulnerabilitiesPortfolioResponse {
+  items: PortfolioVulnerability[];
+  scan_summary: {
+    total_snapshots_checked: number;
+    complete_scans: number;
+    incomplete_or_failed_scans: number;
+    not_requested_scans: number;
+  };
 }
 
 export interface PortfolioScenario {
@@ -195,8 +247,26 @@ export interface PortfolioApprovalsResponse {
     repository_name: string;
     scenario_name: string;
     status: string;
+    target_packages: Record<string, string>;
+    package_transitions: Array<{
+      package: string;
+      current_version: string | null;
+      proposed_version: string | null;
+      target_specifier: string;
+    }>;
+    vulnerability_impact: {
+      resolved_vulns_count: number;
+      proposed_vulns_count: number;
+    };
+    test_run_summary: {
+      exit_code: number;
+      passed: number;
+      failed: number;
+    } | null;
     static_risk_level: RiskLevel | null;
+    static_risk_score: number | null;
     observed_risk_level: RiskLevel | null;
+    payload_hash: string;
     created_at: string;
   }>;
   decisions: Array<{
@@ -207,10 +277,90 @@ export interface PortfolioApprovalsResponse {
     repository_name: string;
     action: string;
     target_ref: string;
+    payload_hash: string;
     status: string;
     approved_by: string;
     reviewer_comment: string;
     approved_at: string;
+    executed_at: string | null;
+  }>;
+  audit_logs: Array<{
+    id: string;
+    actor: string;
+    event_type: string;
+    approval_id: string | null;
+    event_metadata: Record<string, unknown>;
+    created_at: string;
+  }>;
+}
+
+export interface GeneratedReportRecord {
+  id: string;
+  report_type: "repository" | "portfolio";
+  repository_id: string | null;
+  title: string;
+  status: string;
+  payload_hash: string;
+  markdown: string;
+  report_data: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface ScenarioDependencyDiffResponse {
+  scenario_id: string;
+  scenario_name: string;
+  base_snapshot_id: string;
+  dry_run_success: boolean;
+  conflicts: string[];
+  package_transitions: Array<{
+    package: string;
+    current_version: string | null;
+    proposed_version: string | null;
+    target_specifier: string;
+    is_outdated_in_base: boolean;
+    latest_pypi_version: string | null;
+  }>;
+  proposed_vulnerabilities: Array<{
+    package_name: string;
+    advisory_id: string;
+    severity: string;
+    summary: string;
+    fixed_versions: string[];
+  }>;
+  added: Array<{
+    name: string;
+    old_version: string | null;
+    new_version: string | null;
+    is_direct: boolean;
+    baseline_advisories?: string[];
+  }>;
+  removed: Array<{
+    name: string;
+    old_version: string | null;
+    new_version: string | null;
+    is_direct: boolean;
+    baseline_advisories?: string[];
+  }>;
+  upgraded: Array<{
+    name: string;
+    old_version: string | null;
+    new_version: string | null;
+    is_direct: boolean;
+    baseline_advisories?: string[];
+  }>;
+  downgraded: Array<{
+    name: string;
+    old_version: string | null;
+    new_version: string | null;
+    is_direct: boolean;
+    baseline_advisories?: string[];
+  }>;
+  unchanged: Array<{
+    name: string;
+    old_version: string | null;
+    new_version: string | null;
+    is_direct: boolean;
+    baseline_advisories?: string[];
   }>;
 }
 

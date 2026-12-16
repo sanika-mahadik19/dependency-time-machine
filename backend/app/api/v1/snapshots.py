@@ -40,23 +40,55 @@ from app.schemas.snapshot import (
 router = APIRouter()
 
 
+def _advisory_links(advisory_id: str, aliases: list[str]) -> list[dict[str, str]]:
+    links = [{"label": advisory_id, "url": f"https://osv.dev/vulnerability/{advisory_id}"}]
+    for alias in aliases[:4]:
+        if alias.startswith("CVE-"):
+            links.append({"label": alias, "url": f"https://nvd.nist.gov/vuln/detail/{alias}"})
+        elif alias.startswith("GHSA-"):
+            links.append({"label": alias, "url": f"https://github.com/advisories/{alias}"})
+    return links
+
+
+def _risk_category_for_severity(sev: str) -> str:
+    s = sev.lower()
+    if s == "critical":
+        return "Critical Risk"
+    if s == "high":
+        return "High Risk"
+    if s == "medium":
+        return "Medium Risk"
+    return "Low Risk"
+
+
 @router.get("/vulnerabilities")
 def list_portfolio_vulnerabilities(
     severity: str | None = Query(None),
     repo_id: UUID | None = Query(None),
     search: str | None = Query(None),
+    sort_by: str = Query("severity", pattern="^(severity|package_name|risk)$"),
+    sort_dir: str = Query("desc", pattern="^(asc|desc)$"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> list[dict]:
-    """List vulnerability alerts across latest snapshots of the user's repositories."""
+) -> dict:
+    """List vulnerability alerts and OSV scan status across latest snapshots of user repositories."""
     repo_stmt = select(Repository)
     if current_user.role != "admin":
         repo_stmt = repo_stmt.where(Repository.owner_id == current_user.id)
     if repo_id is not None:
+        require_repository_access(db, repo_id, current_user)
         repo_stmt = repo_stmt.where(Repository.id == repo_id)
     repos = db.scalars(repo_stmt.order_by(Repository.created_at.desc())).all()
     if not repos:
-        return []
+        return {
+            "items": [],
+            "scan_summary": {
+                "total_snapshots_checked": 0,
+                "complete_scans": 0,
+                "incomplete_or_failed_scans": 0,
+                "not_requested_scans": 0,
+            },
+        }
     repo_ids = [r.id for r in repos]
     repo_map = {r.id: r for r in repos}
 
@@ -70,15 +102,34 @@ def list_portfolio_vulnerabilities(
         if snap.repository_id not in latest_snap_by_repo:
             latest_snap_by_repo[snap.repository_id] = snap
     latest_snaps = list(latest_snap_by_repo.values())
+
+    complete_scans = 0
+    incomplete_scans = 0
+    not_requested_scans = 0
+    for snap in latest_snaps:
+        v_status = str((snap.stats or {}).get("vulnerability_data_status", "not_requested"))
+        if v_status == "available":
+            complete_scans += 1
+        elif v_status in {"unavailable", "checking"}:
+            incomplete_scans += 1
+        else:
+            not_requested_scans += 1
+
+    scan_summary = {
+        "total_snapshots_checked": len(latest_snaps),
+        "complete_scans": complete_scans,
+        "incomplete_or_failed_scans": incomplete_scans,
+        "not_requested_scans": not_requested_scans,
+    }
     if not latest_snaps:
-        return []
+        return {"items": [], "scan_summary": scan_summary}
     snap_by_id = {s.id: s for s in latest_snaps}
 
     nodes = db.scalars(
         select(PackageNode).where(PackageNode.snapshot_id.in_([s.id for s in latest_snaps]))
     ).all()
     if not nodes:
-        return []
+        return {"items": [], "scan_summary": scan_summary}
     node_by_id = {n.id: n for n in nodes}
 
     vulns = db.scalars(
@@ -90,6 +141,7 @@ def list_portfolio_vulnerabilities(
     items: list[dict] = []
     severity_filter = severity.strip().lower() if severity else None
     search_filter = search.strip().lower() if search else None
+    severity_order = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
     for v in vulns:
         sev = (v.severity.value if hasattr(v.severity, "value") else str(v.severity)).lower()
         if severity_filter and sev != severity_filter:
@@ -102,6 +154,7 @@ def list_portfolio_vulnerabilities(
                 [
                     v.package_name or "",
                     v.advisory_id or "",
+                    " ".join(v.aliases or []),
                     v.summary or "",
                     repo.name if repo else "",
                 ]
@@ -112,6 +165,7 @@ def list_portfolio_vulnerabilities(
             node.resolved_version if node else None,
             node.pypi_metadata if node else None,
         )
+        links = _advisory_links(v.advisory_id, list(v.aliases or []))
         items.append(
             {
                 "id": str(v.id),
@@ -122,16 +176,35 @@ def list_portfolio_vulnerabilities(
                 "advisory_id": v.advisory_id,
                 "aliases": v.aliases,
                 "severity": sev,
+                "risk_category": _risk_category_for_severity(sev),
                 "cvss_score": float(v.cvss_score) if v.cvss_score is not None else None,
+                "affected_ranges": v.affected_ranges,
                 "fixed_versions": v.fixed_versions,
                 "summary": v.summary,
+                "references": links,
                 "retrieved_at": v.retrieved_at.isoformat(),
                 "snapshot_id": str(snap.id) if snap else None,
+                "snapshot_commit_sha": snap.commit_sha if snap else None,
                 "repository_id": str(repo.id) if repo else None,
                 "repository_name": repo.name if repo else "",
             }
         )
-    return items
+
+    reverse = sort_dir == "desc"
+    if sort_by == "package_name":
+        items.sort(key=lambda x: (x["package_name"] or "").lower(), reverse=reverse)
+    elif sort_by == "risk":
+        items.sort(
+            key=lambda x: (
+                severity_order.get(x["severity"], 0),
+                x["cvss_score"] if x["cvss_score"] is not None else 0.0,
+            ),
+            reverse=reverse,
+        )
+    else:
+        items.sort(key=lambda x: severity_order.get(x["severity"], 0), reverse=reverse)
+
+    return {"items": items, "scan_summary": scan_summary}
 
 
 @router.get(
@@ -177,10 +250,28 @@ def diff_snapshots(
     require_snapshot_access(db, base_snapshot_id, current_user)
     require_snapshot_access(db, target_snapshot_id, current_user)
 
-    def _load(snap_id: UUID) -> tuple[dict[str, dict], set[tuple[str | None, str, str]]]:
+    def _load(
+        snap_id: UUID,
+    ) -> tuple[dict[str, dict], set[tuple[str | None, str, str]], dict[str, dict]]:
         nodes = db.scalars(select(PackageNode).where(PackageNode.snapshot_id == snap_id)).all()
         id_to_name = {n.id: n.name for n in nodes}
+        node_ids = [n.id for n in nodes]
+        vulns_by_node: dict[UUID, list[str]] = {}
+        if node_ids:
+            for vr in db.scalars(
+                select(VulnerabilityRecord).where(VulnerabilityRecord.package_node_id.in_(node_ids))
+            ).all():
+                if vr.package_node_id:
+                    vulns_by_node.setdefault(vr.package_node_id, []).append(vr.advisory_id)
         node_map = {n.name: {"resolved_version": n.resolved_version} for n in nodes}
+        meta_map = {
+            n.name: {
+                "is_direct": n.is_direct,
+                "version": n.resolved_version,
+                "advisories": vulns_by_node.get(n.id, []),
+            }
+            for n in nodes
+        }
         edges = db.scalars(select(DependencyEdge).where(DependencyEdge.snapshot_id == snap_id)).all()
         edge_set = {
             (
@@ -191,20 +282,51 @@ def diff_snapshots(
             for e in edges
             if e.child_node_id in id_to_name
         }
-        return node_map, edge_set
+        return node_map, edge_set, meta_map
 
-    b_nodes, b_edges = _load(base_snapshot_id)
-    t_nodes, t_edges = _load(target_snapshot_id)
+    b_nodes, b_edges, b_meta = _load(base_snapshot_id)
+    t_nodes, t_edges, t_meta = _load(target_snapshot_id)
     diff = diff_snapshot_graphs(b_nodes, t_nodes, b_edges, t_edges)
+
+    def _enrich(items: list[dict], source: dict[str, dict]) -> list[dict]:
+        enriched = []
+        for item in items:
+            name = item.get("name", "")
+            meta = source.get(name) or t_meta.get(name) or b_meta.get(name) or {}
+            enriched.append(
+                {
+                    **item,
+                    "is_direct": meta.get("is_direct", False),
+                    "advisories": meta.get("advisories", []),
+                }
+            )
+        return enriched
+
+    unchanged_items = [
+        {
+            "name": name,
+            "version": b_nodes[name]["resolved_version"],
+            "is_direct": t_meta.get(name, b_meta.get(name, {})).get("is_direct", False),
+            "advisories": t_meta.get(name, b_meta.get(name, {})).get("advisories", []),
+        }
+        for name in sorted(b_nodes.keys() & t_nodes.keys())
+        if b_nodes[name]["resolved_version"] == t_nodes[name]["resolved_version"]
+    ]
+    is_identical = (
+        base_snapshot_id == target_snapshot_id
+        or (not diff.added and not diff.removed and not diff.upgraded and not diff.downgraded)
+    )
     return SnapshotDiffResponse(
         base_snapshot_id=base_snapshot_id,
         target_snapshot_id=target_snapshot_id,
-        added=diff.added,
-        removed=diff.removed,
-        upgraded=diff.upgraded,
-        downgraded=diff.downgraded,
+        added=_enrich(diff.added, t_meta),
+        removed=_enrich(diff.removed, b_meta),
+        upgraded=_enrich(diff.upgraded, t_meta),
+        downgraded=_enrich(diff.downgraded, t_meta),
+        unchanged=unchanged_items,
         unchanged_count=diff.unchanged_count,
         edge_changes=diff.edge_changes,
+        identical=is_identical,
     )
 
 
@@ -323,8 +445,12 @@ def list_snapshot_vulnerabilities(
             aliases=v.aliases,
             severity=v.severity.value if hasattr(v.severity, "value") else str(v.severity),
             cvss_score=float(v.cvss_score) if v.cvss_score is not None else None,
+            affected_ranges=v.affected_ranges,
             fixed_versions=v.fixed_versions,
             summary=v.summary,
+            risk_category=_risk_category_for_severity(
+                v.severity.value if hasattr(v.severity, "value") else str(v.severity)
+            ),
             retrieved_at=v.retrieved_at,
         )
         for v in vulns

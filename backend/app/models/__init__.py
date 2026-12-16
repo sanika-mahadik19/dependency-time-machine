@@ -1,6 +1,6 @@
 from app.models.analysis import ApiChange, ApiUsage, Finding, VulnerabilityRecord
 from app.models.auth import User, UserSession
-from app.models.governance import Approval, AuditLog, EvalCase, Job
+from app.models.governance import Approval, AuditLog, EvalCase, GeneratedReport, Job
 from app.models.graph import DependencyEdge, PackageNode
 from app.models.repository import (
     EvidenceType,
@@ -21,6 +21,7 @@ __all__ = [
     "EvalCase",
     "EvidenceType",
     "Finding",
+    "GeneratedReport",
     "Job",
     "PackageNode",
     "Recommendation",

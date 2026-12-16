@@ -89,3 +89,24 @@ class EvalCase(UUIDPrimaryKeyMixin, Base):
     actual_outcome: Mapped[str] = mapped_column(String(32), nullable=False)
     actual_affected_files: Mapped[list] = mapped_column(JSONType, default=list, nullable=False)
     notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
+
+class GeneratedReport(UUIDPrimaryKeyMixin, TimestampMixin, Base):
+    __tablename__ = "generated_reports"
+
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=False,
+    )
+    report_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    repository_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("repositories.id", ondelete="SET NULL"),
+        index=True,
+        nullable=True,
+    )
+    title: Mapped[str] = mapped_column(String(255), nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="completed", nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    markdown: Mapped[str] = mapped_column(Text, nullable=False)
+    report_data: Mapped[dict] = mapped_column(JSONType, default=dict, nullable=False)

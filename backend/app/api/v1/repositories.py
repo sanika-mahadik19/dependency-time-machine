@@ -194,14 +194,19 @@ def list_repositories(
 
 @router.get("/dashboard/summary")
 def get_dashboard_summary(
+    repo_id: UUID | None = Query(None),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Return aggregate user-scoped dashboard metrics from persisted repository data."""
-    repo_stmt = select(Repository)
-    if current_user.role != "admin":
-        repo_stmt = repo_stmt.where(Repository.owner_id == current_user.id)
-    repos = db.scalars(repo_stmt.order_by(Repository.created_at.desc())).all()
+    """Return aggregate user-scoped dashboard metrics (optionally filtered to one repo)."""
+    if repo_id is not None:
+        selected_repo = require_repository_access(db, repo_id, current_user)
+        repos = [selected_repo]
+    else:
+        repo_stmt = select(Repository)
+        if current_user.role != "admin":
+            repo_stmt = repo_stmt.where(Repository.owner_id == current_user.id)
+        repos = db.scalars(repo_stmt.order_by(Repository.created_at.desc())).all()
     repo_ids = [r.id for r in repos]
     repo_names = {r.id: r.name for r in repos}
 
@@ -210,6 +215,8 @@ def get_dashboard_summary(
             "repository_count": 0,
             "snapshot_count": 0,
             "total_dependencies": 0,
+            "direct_dependencies": 0,
+            "transitive_dependencies": 0,
             "vulnerable_dependencies": 0,
             "critical_high_vulnerabilities": 0,
             "outdated_dependencies": 0,
@@ -218,10 +225,23 @@ def get_dashboard_summary(
             "pending_approvals": 0,
             "vulnerability_count": 0,
             "failed_jobs": 0,
+            "osv_scan_status": "not_requested",
             "risk_distribution": {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0},
+            "risk_breakdown": {
+                "denominator": 0,
+                "denominator_label": "analyzed dependencies",
+                "safe_count": 0,
+                "categories": {
+                    "critical": {"count": 0, "percentage": 0.0, "packages": []},
+                    "high": {"count": 0, "percentage": 0.0, "packages": []},
+                    "medium": {"count": 0, "percentage": 0.0, "packages": []},
+                    "low": {"count": 0, "percentage": 0.0, "packages": []},
+                },
+            },
             "recent_scenarios": [],
             "recent_repositories": [],
             "recent_alerts": [],
+            "recent_jobs": [],
             "dependency_trends": [],
         }
 
@@ -235,7 +255,19 @@ def get_dashboard_summary(
     for snap in snapshots:
         if snap.repository_id not in latest_snapshot_by_repo:
             latest_snapshot_by_repo[snap.repository_id] = snap
-    latest_snap_ids = [s.id for s in latest_snapshot_by_repo.values()]
+    latest_snaps = list(latest_snapshot_by_repo.values())
+    latest_snap_ids = [s.id for s in latest_snaps]
+    snap_by_id = {s.id: s for s in latest_snaps}
+
+    scan_statuses = {str((s.stats or {}).get("vulnerability_data_status", "unknown")) for s in latest_snaps}
+    if not latest_snaps:
+        osv_scan_status = "not_requested"
+    elif "unavailable" in scan_statuses:
+        osv_scan_status = "incomplete"
+    elif "available" in scan_statuses:
+        osv_scan_status = "complete"
+    else:
+        osv_scan_status = "not_requested"
 
     latest_nodes = (
         db.scalars(select(PackageNode).where(PackageNode.snapshot_id.in_(latest_snap_ids))).all()
@@ -255,12 +287,58 @@ def get_dashboard_summary(
         else []
     )
 
+    vulns_by_node: dict[UUID, list[VulnerabilityRecord]] = {}
+    for v in vulns:
+        if v.package_node_id is not None:
+            vulns_by_node.setdefault(v.package_node_id, []).append(v)
+
+    direct_dependencies = sum(1 for n in latest_nodes if n.is_direct)
+    transitive_dependencies = len(latest_nodes) - direct_dependencies
+
     outdated_count = 0
+    severity_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+    risk_buckets: dict[str, list[dict]] = {"critical": [], "high": [], "medium": [], "low": []}
+    safe_count = 0
+
     for node in latest_nodes:
-        if node.is_direct:
-            _, is_outdated = compute_outdated_status(node.resolved_version, node.pypi_metadata)
-            if is_outdated:
-                outdated_count += 1
+        _, is_outdated = compute_outdated_status(node.resolved_version, node.pypi_metadata)
+        if node.is_direct and is_outdated:
+            outdated_count += 1
+        node_vulns = vulns_by_node.get(node.id, [])
+        snap = snap_by_id.get(node.snapshot_id)
+        repo_name = repo_names.get(snap.repository_id, "") if snap else ""
+        if node_vulns:
+            top_sev = max(
+                node_vulns,
+                key=lambda item: severity_rank.get(
+                    (item.severity.value if hasattr(item.severity, "value") else str(item.severity)).lower(),
+                    2,
+                ),
+            )
+            sev_key = (top_sev.severity.value if hasattr(top_sev.severity, "value") else str(top_sev.severity)).lower()
+            if sev_key not in risk_buckets:
+                sev_key = "medium"
+            risk_buckets[sev_key].append(
+                {
+                    "name": node.name,
+                    "version": node.resolved_version,
+                    "repository_name": repo_name,
+                    "risk_level": sev_key,
+                    "advisory_ids": [item.advisory_id for item in node_vulns[:4]],
+                }
+            )
+        elif is_outdated:
+            risk_buckets["low"].append(
+                {
+                    "name": node.name,
+                    "version": node.resolved_version,
+                    "repository_name": repo_name,
+                    "risk_level": "low",
+                    "advisory_ids": ["Outdated PyPI release"],
+                }
+            )
+        else:
+            safe_count += 1
 
     vuln_node_ids = {v.package_node_id for v in vulns if v.package_node_id is not None}
     risk_distribution = {"critical": 0, "high": 0, "medium": 0, "low": 0, "unknown": 0}
@@ -273,6 +351,21 @@ def get_dashboard_summary(
             risk_distribution["unknown"] += 1
         if sev in {"critical", "high"}:
             crit_high_count += 1
+
+    denominator = len(latest_nodes)
+    risk_breakdown = {
+        "denominator": denominator,
+        "denominator_label": "analyzed resolved packages",
+        "safe_count": safe_count,
+        "categories": {
+            cat: {
+                "count": len(items),
+                "percentage": round((len(items) / denominator) * 100, 1) if denominator > 0 else 0.0,
+                "packages": items[:12],
+            }
+            for cat, items in risk_buckets.items()
+        },
+    }
 
     scenarios = db.scalars(
         select(UpgradeScenario)
@@ -316,12 +409,33 @@ def get_dashboard_summary(
         or 0
     )
 
+    recent_jobs_rows = db.scalars(
+        select(Job)
+        .where(Job.repository_id.in_(repo_ids))
+        .order_by(Job.created_at.desc())
+        .limit(6)
+    ).all()
+    recent_jobs = [
+        {
+            "id": str(j.id),
+            "job_type": j.job_type,
+            "repository_id": str(j.repository_id) if j.repository_id else None,
+            "repository_name": repo_names.get(j.repository_id, "") if j.repository_id else "",
+            "scenario_id": str(j.scenario_id) if j.scenario_id else None,
+            "status": j.status,
+            "progress_pct": j.progress_pct,
+            "current_step": j.current_step,
+            "error_message": j.error_message,
+            "created_at": j.created_at.isoformat(),
+            "finished_at": j.finished_at.isoformat() if j.finished_at else None,
+        }
+        for j in recent_jobs_rows
+    ]
+
     recent_alerts = []
     for v in vulns[:6]:
         node = node_by_id.get(v.package_node_id) if v.package_node_id else None
-        snap = (
-            next((s for s in latest_snapshot_by_repo.values() if node and s.id == node.snapshot_id), None)
-        )
+        snap = snap_by_id.get(node.snapshot_id) if node else None
         recent_alerts.append(
             {
                 "id": str(v.id),
@@ -336,7 +450,7 @@ def get_dashboard_summary(
         )
 
     recent_repositories = []
-    for repo in repos[:5]:
+    for repo in repos[:8]:
         latest_snap = latest_snapshot_by_repo.get(repo.id)
         stats = latest_snap.stats if latest_snap else {}
         recent_repositories.append(
@@ -368,6 +482,8 @@ def get_dashboard_summary(
         "repository_count": len(repos),
         "snapshot_count": len(snapshot_ids),
         "total_dependencies": len(latest_nodes),
+        "direct_dependencies": direct_dependencies,
+        "transitive_dependencies": transitive_dependencies,
         "vulnerable_dependencies": len(vuln_node_ids),
         "critical_high_vulnerabilities": crit_high_count,
         "outdated_dependencies": outdated_count,
@@ -376,7 +492,9 @@ def get_dashboard_summary(
         "pending_approvals": pending_approvals,
         "vulnerability_count": len(vulns),
         "failed_jobs": failed_jobs,
+        "osv_scan_status": osv_scan_status,
         "risk_distribution": risk_distribution,
+        "risk_breakdown": risk_breakdown,
         "recent_scenarios": [
             {
                 "id": str(item.id),
@@ -396,6 +514,7 @@ def get_dashboard_summary(
         ],
         "recent_repositories": recent_repositories,
         "recent_alerts": recent_alerts,
+        "recent_jobs": recent_jobs,
         "dependency_trends": dependency_trends,
     }
 

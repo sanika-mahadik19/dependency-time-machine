@@ -16,7 +16,9 @@ from app.analyzers.api_compat import match_api_changes
 from app.analyzers.graph_builder import build_dependency_graph, compute_blast_radius
 from app.analyzers.manifest_parser import ParsedRequirement
 from app.analyzers.osv_client import query_osv_batch, version_in_osv_ranges
+from app.analyzers.pypi_client import compute_outdated_status
 from app.analyzers.resolver import ResolutionResult, ResolvedPackage, resolve_requirements
+from app.config import get_settings
 from app.llm.client import generate_grounded_failure_report
 from app.llm.sanitizer import sanitize_untrusted_text
 from app.models.analysis import ApiUsage, Finding, VulnerabilityRecord
@@ -122,7 +124,13 @@ def create_upgrade_scenario(
         if pkg not in {r.name for r in reqs}:
             reqs.append(ParsedRequirement(name=pkg, specifier=spec))
 
-    res = resolve_requirements(reqs, allow_network=allow_network)
+    settings = get_settings()
+    res = resolve_requirements(
+        reqs,
+        allow_network=allow_network,
+        python_version=repo.python_version,
+        target_platform=settings.resolution_target_platform,
+    )
     resolution_conflict = allow_network and not res.success
 
     # Blast radius & static API checks
@@ -207,16 +215,26 @@ def create_upgrade_scenario(
     target_hi_crit = 0
     target_med = 0
     resolved_vulns = 0
+    proposed_vulnerabilities: list[dict[str, Any]] = []
     if allow_network:
         target_pairs = [(p, tv) for p, _, tv in upgrades if tv]
         target_osv = query_osv_batch(target_pairs)
-        for _pkg, vulns in target_osv.items():
+        for pkg_key, vulns in target_osv.items():
             for v in vulns:
                 sev_val = v["severity"].value if hasattr(v["severity"], "value") else str(v["severity"])
                 if sev_val in {"high", "critical"}:
                     target_hi_crit += 1
                 elif sev_val == "medium":
                     target_med += 1
+                proposed_vulnerabilities.append(
+                    {
+                        "package_name": pkg_key,
+                        "advisory_id": v.get("advisory_id", ""),
+                        "severity": sev_val,
+                        "summary": v.get("summary", ""),
+                        "fixed_versions": v.get("fixed_versions", []),
+                    }
+                )
 
     for pkg, _, to_ver in upgrades:
         base_node = node_map.get(pkg)
@@ -242,11 +260,67 @@ def create_upgrade_scenario(
             break
 
     transitive_churn = 0
-    if res.success:
-        base_versions = {n.name: n.resolved_version for n in nodes}
-        for name, pkg_obj in res.packages.items():
-            if name not in norm_targets and base_versions.get(name) != pkg_obj.version:
+    base_versions = {n.name: n.resolved_version for n in nodes}
+    expected_added: list[dict[str, Any]] = []
+    expected_removed: list[dict[str, Any]] = []
+    expected_upgraded: list[dict[str, Any]] = []
+    expected_downgraded: list[dict[str, Any]] = []
+    expected_unchanged: list[dict[str, Any]] = []
+
+    proposed_packages: dict[str, str | None] = {}
+    if res.success and res.packages:
+        for name_key, pkg_obj in res.packages.items():
+            proposed_packages[name_key] = pkg_obj.version
+            if name_key not in norm_targets and base_versions.get(name_key) != pkg_obj.version:
                 transitive_churn += 1
+    else:
+        proposed_packages = dict(base_versions)
+        for pkg, _, to_ver in upgrades:
+            proposed_packages[pkg] = to_ver
+
+    all_pkg_names = sorted(set(base_versions.keys()) | set(proposed_packages.keys()))
+    from packaging.version import InvalidVersion, Version
+
+    for name_key in all_pkg_names:
+        old_v = base_versions.get(name_key)
+        new_v = proposed_packages.get(name_key)
+        base_node = node_map.get(name_key)
+        is_direct = base_node.is_direct if base_node else (name_key in norm_targets)
+        if name_key not in base_versions:
+            expected_added.append({"name": name_key, "old_version": None, "new_version": new_v, "is_direct": is_direct})
+        elif name_key not in proposed_packages:
+            expected_removed.append({"name": name_key, "old_version": old_v, "new_version": None, "is_direct": is_direct})
+        elif old_v == new_v:
+            expected_unchanged.append({"name": name_key, "old_version": old_v, "new_version": new_v, "is_direct": is_direct})
+        else:
+            kind = "upgraded"
+            try:
+                if old_v and new_v and Version(new_v) < Version(old_v):
+                    kind = "downgraded"
+            except InvalidVersion:
+                pass
+            entry = {"name": name_key, "old_version": old_v, "new_version": new_v, "is_direct": is_direct}
+            if kind == "downgraded":
+                expected_downgraded.append(entry)
+            else:
+                expected_upgraded.append(entry)
+
+    package_transitions = []
+    for pkg, from_ver, to_ver in upgrades:
+        base_node = node_map.get(pkg)
+        latest_ver, is_outdated = compute_outdated_status(
+            from_ver, base_node.pypi_metadata if base_node else None
+        )
+        package_transitions.append(
+            {
+                "package": pkg,
+                "current_version": from_ver,
+                "proposed_version": to_ver,
+                "target_specifier": norm_targets.get(pkg, ""),
+                "is_outdated_in_base": is_outdated,
+                "latest_pypi_version": latest_ver,
+            }
+        )
 
     static_risk = evaluate_static_risk(
         StaticRiskInput(
@@ -274,6 +348,16 @@ def create_upgrade_scenario(
             "dry_run_success": res.success,
             "conflicts": res.conflicts,
             "blast_radius": blast,
+            "package_transitions": package_transitions,
+            "proposed_vulnerabilities": proposed_vulnerabilities,
+            "resolved_vulns_count": resolved_vulns,
+            "dependency_diff": {
+                "added": expected_added,
+                "removed": expected_removed,
+                "upgraded": expected_upgraded,
+                "downgraded": expected_downgraded,
+                "unchanged": expected_unchanged,
+            },
         },
         static_risk_level=RiskLevel(static_risk.level),
         static_risk_score=static_risk.score,

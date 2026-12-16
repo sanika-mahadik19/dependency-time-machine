@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -14,9 +15,10 @@ from app.core.deps import (
     require_scenario_access,
 )
 from app.db.session import get_db
-from app.models.analysis import Finding
+from app.models.analysis import Finding, VulnerabilityRecord
 from app.models.auth import User
-from app.models.governance import Approval, AuditLog, Job
+from app.models.governance import Approval, AuditLog, GeneratedReport, Job
+from app.models.graph import PackageNode
 from app.models.repository import EvidenceType, Repository, Severity
 from app.models.simulation import Recommendation, TestRun, UpgradeScenario
 from app.sandbox_runner.junit_parser import diff_test_suites
@@ -27,6 +29,11 @@ from app.schemas.scenario import (
     ScenarioDetail,
     ScenarioRunRequest,
     ScenarioSummary,
+)
+from app.services.pdf_service import render_markdown_to_pdf
+from app.services.report_service import (
+    generate_portfolio_risk_report,
+    generate_repository_risk_report,
 )
 from app.services.scenario_service import (
     build_partitioned_report,
@@ -49,6 +56,11 @@ class ApprovalCreateRequest(BaseModel):
 
 class ApprovalDecisionRequest(BaseModel):
     reviewer_comment: str = Field(default="", max_length=2000)
+
+
+class ReportGenerateRequest(BaseModel):
+    report_type: Literal["repository", "portfolio"] = "repository"
+    repository_id: UUID | None = None
 
 
 def _reviewer_identity(
@@ -221,16 +233,126 @@ def list_portfolio_reports(
     return out
 
 
+@router.post("/reports/generate", status_code=status.HTTP_201_CREATED)
+def generate_report_endpoint(
+    payload: ReportGenerateRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Generate and persist a real repository or portfolio risk report."""
+    if payload.report_type == "repository":
+        if payload.repository_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="repository_id is required when report_type is 'repository'.",
+            )
+        repo = require_repository_access(db, payload.repository_id, current_user)
+        row = generate_repository_risk_report(db, owner=current_user, repo=repo)
+    else:
+        row = generate_portfolio_risk_report(db, owner=current_user)
+
+    return {
+        "id": str(row.id),
+        "report_type": row.report_type,
+        "repository_id": str(row.repository_id) if row.repository_id else None,
+        "title": row.title,
+        "status": row.status,
+        "payload_hash": row.payload_hash,
+        "markdown": row.markdown,
+        "report_data": row.report_data,
+        "created_at": row.created_at.isoformat(),
+    }
+
+
+@router.get("/reports/history")
+def list_generated_reports(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict]:
+    """List persisted generated repository and portfolio risk reports."""
+    stmt = select(GeneratedReport)
+    if current_user.role != "admin":
+        stmt = stmt.where(GeneratedReport.owner_id == current_user.id)
+    rows = db.scalars(stmt.order_by(GeneratedReport.created_at.desc()).limit(50)).all()
+    return [
+        {
+            "id": str(r.id),
+            "report_type": r.report_type,
+            "repository_id": str(r.repository_id) if r.repository_id else None,
+            "title": r.title,
+            "status": r.status,
+            "payload_hash": r.payload_hash,
+            "markdown": r.markdown,
+            "report_data": r.report_data,
+            "created_at": r.created_at.isoformat(),
+        }
+        for r in rows
+    ]
+
+
+@router.get("/reports/{report_id}/download")
+def download_generated_report(
+    report_id: UUID,
+    format: str = Query("pdf", pattern="^(pdf|markdown|json)$"),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """Download a persisted report as PDF, Markdown, or JSON."""
+    row = db.get(GeneratedReport, report_id)
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
+    if current_user.role != "admin" and row.owner_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have access to this report.",
+        )
+
+    slug = f"dtm-{row.report_type}-report-{str(row.id)[:8]}"
+    if format == "markdown":
+        return Response(
+            content=row.markdown.encode("utf-8"),
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{slug}.md"'},
+        )
+    if format == "json":
+        import json
+
+        body = json.dumps(
+            {
+                "id": str(row.id),
+                "title": row.title,
+                "report_type": row.report_type,
+                "payload_hash": row.payload_hash,
+                "created_at": row.created_at.isoformat(),
+                "report_data": row.report_data,
+                "markdown": row.markdown,
+            },
+            indent=2,
+        )
+        return Response(
+            content=body.encode("utf-8"),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{slug}.json"'},
+        )
+
+    pdf_bytes = render_markdown_to_pdf(row.title, row.markdown, row.payload_hash)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{slug}.pdf"'},
+    )
+
+
 @router.get("/approvals")
 def list_portfolio_approvals(
     status_filter: str | None = Query(None, alias="status"),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """List governance approval decisions and pending scenarios across user repositories."""
+    """List governance approval decisions, pending scenarios, and audit history across user repositories."""
     repo_map = _user_repos(db, current_user)
     if not repo_map:
-        return {"pending_scenarios": [], "decisions": []}
+        return {"pending_scenarios": [], "decisions": [], "audit_logs": []}
     scenarios = db.scalars(
         select(UpgradeScenario)
         .where(UpgradeScenario.repository_id.in_(list(repo_map.keys())))
@@ -238,7 +360,7 @@ def list_portfolio_approvals(
     ).all()
     sc_map = {s.id: s for s in scenarios}
     if not sc_map:
-        return {"pending_scenarios": [], "decisions": []}
+        return {"pending_scenarios": [], "decisions": [], "audit_logs": []}
 
     decisions = db.scalars(
         select(Approval)
@@ -246,6 +368,11 @@ def list_portfolio_approvals(
         .order_by(Approval.approved_at.desc())
     ).all()
     decided_sc_ids = {d.scenario_id for d in decisions}
+
+    runs = db.scalars(select(TestRun).where(TestRun.scenario_id.in_(list(sc_map.keys())))).all()
+    runs_by_sc: dict[UUID, dict[str, TestRun]] = {}
+    for r in runs:
+        runs_by_sc.setdefault(r.scenario_id, {})[r.run_role] = r
 
     wanted_status = status_filter.strip().lower() if status_filter else None
     pending_scenarios = []
@@ -255,6 +382,10 @@ def list_portfolio_approvals(
             if wanted_status and wanted_status != "pending":
                 continue
             repo = repo_map.get(s.repository_id)
+            res_data = s.resolution_result or {}
+            sc_runs = runs_by_sc.get(s.id, {})
+            upg = sc_runs.get("upgraded")
+            report_meta = build_partitioned_report(db, s)
             pending_scenarios.append(
                 {
                     "scenario_id": str(s.id),
@@ -262,14 +393,33 @@ def list_portfolio_approvals(
                     "repository_name": repo.name if repo else "",
                     "scenario_name": s.name,
                     "status": st_val,
+                    "target_packages": s.target_packages,
+                    "package_transitions": res_data.get("package_transitions", []),
+                    "vulnerability_impact": {
+                        "resolved_vulns_count": res_data.get("resolved_vulns_count", 0),
+                        "proposed_vulns_count": len(res_data.get("proposed_vulnerabilities", [])),
+                    },
+                    "test_run_summary": (
+                        {
+                            "exit_code": upg.exit_code,
+                            "passed": upg.passed_count,
+                            "failed": upg.failed_count,
+                        }
+                        if upg
+                        else None
+                    ),
                     "static_risk_level": s.static_risk_level.value if s.static_risk_level else None,
+                    "static_risk_score": s.static_risk_score,
                     "observed_risk_level": s.observed_risk_level.value if s.observed_risk_level else None,
+                    "payload_hash": report_meta["payload_hash"],
                     "created_at": s.created_at.isoformat(),
                 }
             )
 
     decision_items = []
+    decision_ids = []
     for d in decisions:
+        decision_ids.append(d.id)
         if wanted_status and d.status.lower() != wanted_status:
             continue
         sc = sc_map.get(d.scenario_id)
@@ -283,15 +433,39 @@ def list_portfolio_approvals(
                 "repository_name": repo.name if repo else "",
                 "action": d.action,
                 "target_ref": d.target_ref,
+                "payload_hash": d.payload_hash,
                 "status": d.status,
                 "approved_by": d.approved_by,
                 "reviewer_comment": d.reviewer_comment,
                 "approved_at": d.approved_at.isoformat(),
+                "executed_at": d.executed_at.isoformat() if d.executed_at else None,
             }
         )
+
+    audit_rows = (
+        db.scalars(
+            select(AuditLog)
+            .where(AuditLog.approval_id.in_(decision_ids))
+            .order_by(AuditLog.created_at.desc())
+        ).all()
+        if decision_ids
+        else []
+    )
+    audit_logs = [
+        {
+            "id": str(row.id),
+            "actor": row.actor,
+            "event_type": row.event_type,
+            "approval_id": str(row.approval_id) if row.approval_id else None,
+            "event_metadata": row.event_metadata,
+            "created_at": row.created_at.isoformat(),
+        }
+        for row in audit_rows
+    ]
     return {
         "pending_scenarios": pending_scenarios,
         "decisions": decision_items,
+        "audit_logs": audit_logs,
     }
 
 
@@ -373,6 +547,77 @@ def get_scenario(
 ) -> ScenarioDetail:
     sc = require_scenario_access(db, scenario_id, current_user)
     return ScenarioDetail.model_validate(sc)
+
+
+@router.get("/scenarios/{scenario_id}/diff")
+def get_scenario_dependency_diff(
+    scenario_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Return baseline snapshot vs scenario proposed dependency comparison."""
+    sc = require_scenario_access(db, scenario_id, current_user)
+    base_nodes = db.scalars(
+        select(PackageNode).where(PackageNode.snapshot_id == sc.base_snapshot_id)
+    ).all()
+    node_ids = [n.id for n in base_nodes]
+    vulns_by_pkg: dict[str, list[str]] = {}
+    if node_ids:
+        for vr in db.scalars(
+            select(VulnerabilityRecord).where(VulnerabilityRecord.package_node_id.in_(node_ids))
+        ).all():
+            vulns_by_pkg.setdefault(vr.package_name, []).append(vr.advisory_id)
+
+    res_data = sc.resolution_result or {}
+    raw_diff = res_data.get("dependency_diff")
+    if not raw_diff:
+        # Compute on the fly for older scenarios created before dependency_diff persistence
+        added, removed, upgraded, downgraded, unchanged = [], [], [], [], []
+        for n in base_nodes:
+            target_spec = sc.target_packages.get(n.name)
+            if target_spec:
+                upgraded.append(
+                    {
+                        "name": n.name,
+                        "old_version": n.resolved_version,
+                        "new_version": target_spec.lstrip("="),
+                        "is_direct": n.is_direct,
+                    }
+                )
+            else:
+                unchanged.append(
+                    {
+                        "name": n.name,
+                        "old_version": n.resolved_version,
+                        "new_version": n.resolved_version,
+                        "is_direct": n.is_direct,
+                    }
+                )
+        raw_diff = {
+            "added": added,
+            "removed": removed,
+            "upgraded": upgraded,
+            "downgraded": downgraded,
+            "unchanged": unchanged,
+        }
+
+    def _with_vulns(items: list[dict]) -> list[dict]:
+        return [{**item, "baseline_advisories": vulns_by_pkg.get(item.get("name", ""), [])} for item in items]
+
+    return {
+        "scenario_id": str(sc.id),
+        "scenario_name": sc.name,
+        "base_snapshot_id": str(sc.base_snapshot_id),
+        "dry_run_success": res_data.get("dry_run_success", True),
+        "conflicts": res_data.get("conflicts", []),
+        "package_transitions": res_data.get("package_transitions", []),
+        "proposed_vulnerabilities": res_data.get("proposed_vulnerabilities", []),
+        "added": _with_vulns(raw_diff.get("added", [])),
+        "removed": _with_vulns(raw_diff.get("removed", [])),
+        "upgraded": _with_vulns(raw_diff.get("upgraded", [])),
+        "downgraded": _with_vulns(raw_diff.get("downgraded", [])),
+        "unchanged": _with_vulns(raw_diff.get("unchanged", [])),
+    }
 
 
 @router.post(
@@ -547,6 +792,17 @@ def create_scenario_approval(
 ) -> dict:
     sc = require_scenario_access(db, scenario_id, current_user)
     reviewer = _require_reviewer_role(current_user)
+    existing_decision = db.scalar(
+        select(Approval).where(
+            Approval.scenario_id == sc.id,
+            Approval.status.in_(("approved", "rejected")),
+        )
+    )
+    if existing_decision is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Scenario already has a finalized decision ({existing_decision.status}).",
+        )
     report = build_partitioned_report(db, sc)
     approval = record_approval(
         db,
@@ -610,12 +866,24 @@ def reject_scenario_approval(
 ) -> dict:
     sc = require_scenario_access(db, scenario_id, current_user)
     reviewer = _require_reviewer_role(current_user)
+    existing_decision = db.scalar(
+        select(Approval).where(
+            Approval.scenario_id == sc.id,
+            Approval.status.in_(("approved", "rejected")),
+        )
+    )
+    if existing_decision is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Scenario already has a finalized decision ({existing_decision.status}).",
+        )
+    report = build_partitioned_report(db, sc)
     approval = Approval(
         scenario_id=sc.id,
         action="reject",
         target_ref=f"scenario:{sc.id}",
-        payload_hash="",
-        payload_preview="",
+        payload_hash=report["payload_hash"],
+        payload_preview=report["markdown"],
         approved_by=reviewer,
         reviewer_user_id=current_user.id,
         status="rejected",

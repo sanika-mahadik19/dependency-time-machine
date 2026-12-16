@@ -20,6 +20,21 @@ PYPI_CACHE_TTL_SECONDS = 300.0
 PYPI_CACHE_MAX_ENTRIES = 512
 _cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 _cache_lock = Lock()
+_ORIGINAL_HTTPX_GET = httpx.get
+_http_client: httpx.Client | None = None
+_http_client_lock = Lock()
+
+
+def _get_http_client() -> httpx.Client:
+    global _http_client
+    with _http_client_lock:
+        if _http_client is None or _http_client.is_closed:
+            _http_client = httpx.Client(
+                follow_redirects=False,
+                headers={"Accept": "application/json"},
+                limits=httpx.Limits(max_keepalive_connections=16, max_connections=32),
+            )
+        return _http_client
 
 
 class PyPIClientError(RuntimeError):
@@ -36,15 +51,21 @@ def _request_json(url: str, *, timeout: float = PYPI_TIMEOUT_SECONDS) -> dict[st
         if cached:
             del _cache[url]
 
+    use_monkeypatched_get = httpx.get is not _ORIGINAL_HTTPX_GET
+    client = None if use_monkeypatched_get else _get_http_client()
     last_error = "PyPI request failed."
     for attempt in range(PYPI_MAX_ATTEMPTS):
         try:
-            response = httpx.get(
-                url,
-                timeout=timeout,
-                follow_redirects=False,
-                headers={"Accept": "application/json"},
-            )
+            if use_monkeypatched_get:
+                response = httpx.get(
+                    url,
+                    timeout=timeout,
+                    follow_redirects=False,
+                    headers={"Accept": "application/json"},
+                )
+            else:
+                assert client is not None
+                response = client.get(url, timeout=timeout)
             if response.status_code == 404:
                 raise PyPIClientError("PyPI package or release was not found.")
             if response.status_code == 429 or response.status_code >= 500:

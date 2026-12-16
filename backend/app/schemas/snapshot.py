@@ -52,8 +52,10 @@ class SnapshotDiffResponse(BaseModel):
     removed: list[dict]
     upgraded: list[dict]
     downgraded: list[dict]
+    unchanged: list[dict] = Field(default_factory=list)
     unchanged_count: int
     edge_changes: dict[str, list[dict]]
+    identical: bool = False
 
 
 class ApiUsageDTO(BaseModel):
@@ -79,8 +81,10 @@ class VulnerabilityDTO(BaseModel):
     aliases: list
     severity: str
     cvss_score: float | None = None
+    affected_ranges: list = Field(default_factory=list)
     fixed_versions: list
     summary: str
+    risk_category: str = "medium"
     retrieved_at: datetime
 
 

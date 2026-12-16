@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
-import { CheckCircle2, XCircle } from "lucide-react";
+import { CheckCircle2, Lock, XCircle } from "lucide-react";
 import { useToast } from "@/components/providers";
 import { PanelSkeleton } from "@/components/skeleton";
 import { dtmApi } from "@/lib/api-client";
@@ -17,6 +17,7 @@ export default function ApprovalsPage() {
   const [decisionTarget, setDecisionTarget] = useState<{
     scenarioId: string;
     scenarioName: string;
+    payloadHash: string;
     mode: "approve" | "reject";
   } | null>(null);
   const [comment, setComment] = useState("");
@@ -45,17 +46,27 @@ export default function ApprovalsPage() {
     setSubmitting(true);
     try {
       if (decisionTarget.mode === "approve") {
-        const rep = await dtmApi.getScenarioReport(decisionTarget.scenarioId);
         await dtmApi.createApproval(decisionTarget.scenarioId, {
           action: "publish_pr_comment",
           target_ref: targetRef.trim() || "PR#1",
-          confirm_payload_hash: rep.payload_hash,
+          confirm_payload_hash: decisionTarget.payloadHash,
           reviewer_comment: comment.trim(),
         });
-        showToast("Upgrade approved", "success", `Signed decision recorded for ${decisionTarget.scenarioName}.`);
+        showToast(
+          "Upgrade approved",
+          "success",
+          `Signed decision recorded for ${decisionTarget.scenarioName}.`
+        );
       } else {
-        await dtmApi.rejectApproval(decisionTarget.scenarioId, comment.trim() || "Rejected in governance review.");
-        showToast("Upgrade rejected", "info", `Rejection logged for ${decisionTarget.scenarioName}.`);
+        await dtmApi.rejectApproval(
+          decisionTarget.scenarioId,
+          comment.trim() || "Rejected in governance review."
+        );
+        showToast(
+          "Upgrade rejected",
+          "info",
+          `Rejection logged for ${decisionTarget.scenarioName}.`
+        );
       }
       setDecisionTarget(null);
       setComment("");
@@ -84,6 +95,7 @@ export default function ApprovalsPage() {
         </div>
 
         <select
+          aria-label="Filter approvals by status"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value)}
           className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-white"
@@ -96,7 +108,10 @@ export default function ApprovalsPage() {
       </div>
 
       {error && (
-        <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-500">
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-500"
+        >
           {error}
         </div>
       )}
@@ -111,30 +126,64 @@ export default function ApprovalsPage() {
             No scenarios currently awaiting approval decision.
           </div>
         ) : (
-          <div className="grid gap-3 md:grid-cols-2">
+          <div className="grid gap-4 md:grid-cols-2">
             {data.pending_scenarios.map((sc) => (
               <div
                 key={sc.scenario_id}
                 className="flex flex-col justify-between rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900/70"
               >
-                <div>
-                  <div className="text-xs font-medium text-sky-500">{sc.repository_name}</div>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-sky-500">{sc.repository_name}</span>
+                    <span className="text-[11px] text-slate-400">
+                      {new Date(sc.created_at).toLocaleString()}
+                    </span>
+                  </div>
                   <Link
                     href={`/repos/${sc.repository_id}/scenarios/${sc.scenario_id}`}
-                    className="mt-0.5 block text-base font-semibold text-slate-900 hover:text-sky-500 dark:text-white"
+                    className="block text-base font-semibold text-slate-900 hover:text-sky-500 dark:text-white"
                   >
                     {sc.scenario_name}
                   </Link>
-                  <div className="mt-2 flex flex-wrap gap-2 text-xs">
+
+                  {sc.package_transitions.length > 0 && (
+                    <div className="rounded-xl bg-slate-50 p-2.5 font-mono text-xs dark:bg-slate-950/70">
+                      {sc.package_transitions.map((pt) => (
+                        <div key={pt.package}>
+                          {pt.package}: {pt.current_version || "?"} →{" "}
+                          {pt.proposed_version || pt.target_specifier}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-2 text-xs">
                     <span className="rounded bg-slate-100 px-2 py-0.5 uppercase dark:bg-slate-800">
-                      Status: {sc.status}
-                    </span>
-                    <span className="rounded bg-slate-100 px-2 py-0.5 uppercase dark:bg-slate-800">
-                      Static: {sc.static_risk_level ?? "—"}
+                      Static: {sc.static_risk_level ?? "—"} ({sc.static_risk_score ?? 0})
                     </span>
                     <span className="rounded bg-slate-100 px-2 py-0.5 uppercase dark:bg-slate-800">
                       Observed: {sc.observed_risk_level ?? "not run"}
                     </span>
+                    <span className="rounded bg-slate-100 px-2 py-0.5 dark:bg-slate-800">
+                      Vulns: {sc.vulnerability_impact.resolved_vulns_count} fixed /{" "}
+                      {sc.vulnerability_impact.proposed_vulns_count} in target
+                    </span>
+                    {sc.test_run_summary && (
+                      <span
+                        className={`rounded px-2 py-0.5 ${
+                          sc.test_run_summary.exit_code === 0
+                            ? "bg-emerald-500/15 text-emerald-500"
+                            : "bg-rose-500/15 text-rose-500"
+                        }`}
+                      >
+                        Sandbox: {sc.test_run_summary.passed} pass / {sc.test_run_summary.failed}{" "}
+                        fail
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="font-mono text-[11px] text-slate-500">
+                    Payload SHA-256: {sc.payload_hash.slice(0, 24)}...
                   </div>
                 </div>
 
@@ -145,6 +194,7 @@ export default function ApprovalsPage() {
                       setDecisionTarget({
                         scenarioId: sc.scenario_id,
                         scenarioName: sc.scenario_name,
+                        payloadHash: sc.payload_hash,
                         mode: "approve",
                       })
                     }
@@ -158,6 +208,7 @@ export default function ApprovalsPage() {
                       setDecisionTarget({
                         scenarioId: sc.scenario_id,
                         scenarioName: sc.scenario_name,
+                        payloadHash: sc.payload_hash,
                         mode: "reject",
                       })
                     }
@@ -169,7 +220,7 @@ export default function ApprovalsPage() {
                     href={`/repos/${sc.repository_id}/scenarios/${sc.scenario_id}`}
                     className="ml-auto rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium dark:border-slate-700"
                   >
-                    Inspect Evidence →
+                    Review Evidence →
                   </Link>
                 </div>
               </div>
@@ -178,7 +229,7 @@ export default function ApprovalsPage() {
         )}
       </section>
 
-      {/* Decision History */}
+      {/* Recorded Decisions */}
       <section className="space-y-3">
         <h2 className="text-base font-semibold text-slate-900 dark:text-white">
           Recorded Decisions ({data?.decisions.length ?? 0})
@@ -195,7 +246,7 @@ export default function ApprovalsPage() {
                 className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-sm dark:border-slate-800 dark:bg-slate-900/70"
               >
                 <div className="space-y-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <span
                       className={`rounded px-2 py-0.5 text-xs font-semibold uppercase ${
                         d.status === "approved"
@@ -211,20 +262,70 @@ export default function ApprovalsPage() {
                     <span className="text-xs text-slate-500">({d.repository_name})</span>
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400">
-                    Reviewer: <strong>{d.approved_by}</strong> • Target: <code>{d.target_ref}</code>
+                    Reviewer: <strong>{d.approved_by}</strong> • Target: <code>{d.target_ref}</code>{" "}
+                    • {new Date(d.approved_at).toLocaleString()}
                     {d.reviewer_comment ? ` • "${d.reviewer_comment}"` : ""}
                   </div>
+                  {d.payload_hash && (
+                    <div className="font-mono text-[11px] text-slate-500">
+                      Verified SHA-256: {d.payload_hash}
+                    </div>
+                  )}
                 </div>
                 {d.repository_id && (
                   <Link
                     href={`/repos/${d.repository_id}/scenarios/${d.scenario_id}`}
                     className="text-xs font-semibold text-sky-500 hover:underline"
                   >
-                    Audit Trail →
+                    Scenario Details →
                   </Link>
                 )}
               </div>
             ))}
+          </div>
+        )}
+      </section>
+
+      {/* Immutable Audit Trail */}
+      <section className="space-y-3">
+        <div className="flex items-center gap-2">
+          <Lock className="h-4 w-4 text-slate-400" />
+          <h2 className="text-base font-semibold text-slate-900 dark:text-white">
+            Immutable Governance Audit Log ({data?.audit_logs?.length ?? 0})
+          </h2>
+        </div>
+        {!data?.audit_logs?.length ? (
+          <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-6 text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
+            Audit events will appear here when approval or rejection decisions are committed.
+          </div>
+        ) : (
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 bg-slate-50 uppercase text-slate-500 dark:border-slate-800 dark:bg-slate-950/70 dark:text-slate-400">
+                <tr>
+                  <th className="px-4 py-2.5">Timestamp</th>
+                  <th className="px-4 py-2.5">Event</th>
+                  <th className="px-4 py-2.5">Reviewer Actor</th>
+                  <th className="px-4 py-2.5">Metadata</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                {data.audit_logs.map((log) => (
+                  <tr key={log.id}>
+                    <td className="px-4 py-2.5 font-mono text-slate-500">
+                      {new Date(log.created_at).toLocaleString()}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono font-semibold text-sky-500">
+                      {log.event_type}
+                    </td>
+                    <td className="px-4 py-2.5">{log.actor}</td>
+                    <td className="px-4 py-2.5 font-mono text-[11px] text-slate-500">
+                      {JSON.stringify(log.event_metadata)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </section>
@@ -237,11 +338,16 @@ export default function ApprovalsPage() {
         >
           <div className="w-full max-w-md space-y-4 rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
             <h3 className="text-lg font-semibold text-slate-900 dark:text-white">
-              {decisionTarget.mode === "approve" ? "Approve Upgrade Scenario" : "Reject Upgrade Scenario"}
+              {decisionTarget.mode === "approve"
+                ? "Confirm Upgrade Approval"
+                : "Confirm Upgrade Rejection"}
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               Scenario: <strong>{decisionTarget.scenarioName}</strong>
             </p>
+            <div className="rounded-xl bg-slate-100 p-2.5 font-mono text-[11px] text-slate-600 dark:bg-slate-950 dark:text-slate-300">
+              SHA-256: {decisionTarget.payloadHash}
+            </div>
             {decisionTarget.mode === "approve" && (
               <div>
                 <label className="mb-1 block text-xs font-medium text-slate-500">
@@ -262,7 +368,7 @@ export default function ApprovalsPage() {
                 rows={3}
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}
-                placeholder="Document reasoning and risk acceptance..."
+                placeholder="Document reasoning and risk verification..."
                 className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
               />
             </div>
