@@ -19,6 +19,7 @@ from app.analyzers.pypi_client import (
     PyPIClientError,
     fetch_pypi_project_metadata,
     fetch_pypi_release_metadata,
+    warm_pypi_project_metadata,
 )
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,8 @@ class ResolutionResult:
     failure_reasons: list[str] = field(default_factory=list)
     environment: dict[str, str] = field(default_factory=dict)
     edge_metadata: dict[DependencyEdge, dict[str, Any]] = field(default_factory=dict)
+    optional_requirements: list[dict[str, Any]] = field(default_factory=list)
+    dependency_groups: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -324,10 +327,13 @@ def resolve_requirements(
     python_version: str = "3.12",
     target_platform: str = "linux",
     locked_packages: list[LockedPackage] | None = None,
+    project_requires_python: str = "",
 ) -> ResolutionResult:
     """Resolve Python requirements from lock metadata or PyPI JSON without running pip."""
     environment = _environment(python_version, target_platform)
     active_requirements: list[tuple[ParsedRequirement, Requirement]] = []
+    optional_summary: list[dict[str, Any]] = []
+    dependency_groups: dict[str, int] = {}
     conflicts: list[str] = []
     failures: list[str] = []
     unresolved: set[str] = set()
@@ -338,8 +344,24 @@ def resolve_requirements(
     edge_metadata: dict[DependencyEdge, dict[str, Any]] = {}
     request_timeout = max(0.1, min(float(timeout_seconds), 10.0))
 
+    if project_requires_python and not _release_supports_python(project_requires_python, environment):
+        failures.append(
+            f"Target Python {environment['python_version']} is incompatible with "
+            f"project requires-python {project_requires_python!r}."
+        )
+
     for parsed in requirements:
         if parsed.is_optional:
+            group = parsed.dependency_group or "optional"
+            dependency_groups[group] = dependency_groups.get(group, 0) + 1
+            optional_summary.append(
+                {
+                    "name": canonicalize_name(parsed.name),
+                    "specifier": parsed.specifier,
+                    "group": group,
+                    "source_file": parsed.source_file,
+                }
+            )
             continue
         name = canonicalize_name(parsed.name)
         try:
@@ -381,14 +403,17 @@ def resolve_requirements(
         )
 
     if failures:
-        return _fallback_result(
+        fallback = _fallback_result(
             requirements,
             environment=environment,
             conflicts=conflicts,
             failures=failures,
             unresolved=unresolved,
         )
-    if not active_requirements and locked_packages:
+        fallback.optional_requirements = optional_summary
+        fallback.dependency_groups = dependency_groups
+        return fallback
+    if not active_requirements and locked_packages and not optional_summary:
         return ResolutionResult(
             success=False,
             unresolved_packages=sorted(
@@ -399,11 +424,15 @@ def resolve_requirements(
                 "dependency roots cannot be identified."
             ],
             environment=environment,
+            optional_requirements=optional_summary,
+            dependency_groups=dependency_groups,
         )
     if not active_requirements:
         return ResolutionResult(
             success=True,
             environment=environment,
+            optional_requirements=optional_summary,
+            dependency_groups=dependency_groups,
         )
 
     locked_by_name: dict[str, list[LockedPackage]] = {}
@@ -425,13 +454,16 @@ def resolve_requirements(
             for pin in pins:
                 if not all(item.specifier.contains(pin, prereleases=True) for item in items):
                     conflicts.append(f"Pinned version {pin} for {name} violates another constraint.")
-        return _fallback_result(
+        fallback = _fallback_result(
             requirements,
             environment=environment,
             conflicts=conflicts,
             failures=["Offline resolution has no supported lockfile; transitive dependencies remain unresolved."],
             unresolved=set(direct_names),
         )
+        fallback.optional_requirements = optional_summary
+        fallback.dependency_groups = dependency_groups
+        return fallback
 
     def add_constraint(
         constraint_map: dict[str, list[_Constraint]],
@@ -678,6 +710,15 @@ def resolve_requirements(
             except (InvalidRequirement, ValueError) as exc:
                 failures.append(f"Invalid dependency metadata for {name}=={version}: {exc}")
                 return None
+            if not use_lockfile and allow_network:
+                newly_added_children = [
+                    cname for cname in next_constraints if cname not in constraints
+                ]
+                if len(newly_added_children) > 1:
+                    warm_pypi_project_metadata(
+                        newly_added_children,
+                        timeout=request_timeout,
+                    )
             return search(
                 next_constraints,
                 dict(selected),
@@ -760,6 +801,9 @@ def resolve_requirements(
         backtracks += 1
         return None
 
+    if not use_lockfile and allow_network and len(constraints_by_name) > 1:
+        warm_pypi_project_metadata(constraints_by_name.keys(), timeout=request_timeout)
+
     solved = search(
         {key: list(value) for key, value in constraints_by_name.items()},
         {},
@@ -769,13 +813,16 @@ def resolve_requirements(
         selected_sources,
     )
     if solved is None:
-        return _fallback_result(
+        fallback = _fallback_result(
             requirements,
             environment=environment,
             conflicts=conflicts,
             failures=failures or ["No complete compatible dependency solution was found."],
             unresolved=unresolved | set(constraints_by_name),
         )
+        fallback.optional_requirements = optional_summary
+        fallback.dependency_groups = dependency_groups
+        return fallback
 
     selected, _, resolved_constraints, resolved_edges, resolved_edge_metadata, sources = solved
     packages: dict[str, ResolvedPackage] = {}
@@ -817,7 +864,115 @@ def resolve_requirements(
         failure_reasons=[],
         environment=environment,
         edge_metadata=edge_metadata,
+        optional_requirements=optional_summary,
+        dependency_groups=dependency_groups,
     )
+
+
+def resolve_dependency_groups(
+    requirements: list[ParsedRequirement],
+    *,
+    runtime_packages: set[str] | None = None,
+    project_name: str = "",
+    allow_network: bool = True,
+    python_version: str = "3.12",
+    target_platform: str = "linux",
+    locked_packages: list[LockedPackage] | None = None,
+) -> dict[str, Any]:
+    """Resolve optional & development dependency groups separately from mandatory runtime dependencies."""
+    self_name = canonicalize_name(project_name) if project_name else ""
+    optional_reqs = [
+        r
+        for r in requirements
+        if r.is_optional and (not self_name or canonicalize_name(r.name) != self_name)
+    ]
+    if not optional_reqs:
+        return {"nodes": [], "edges": [], "groups": {}, "unresolved": []}
+
+    group_by_pkg: dict[str, str] = {}
+    pseudo_runtime: list[ParsedRequirement] = []
+    for req in optional_reqs:
+        norm = canonicalize_name(req.name)
+        if req.dependency_group and norm not in group_by_pkg:
+            group_by_pkg[norm] = req.dependency_group
+        pseudo_runtime.append(
+            ParsedRequirement(
+                name=req.name,
+                specifier=req.specifier,
+                extras=req.extras,
+                marker=req.marker,
+                source_file=req.source_file,
+                raw_line=req.raw_line,
+                is_optional=False,
+                is_constraint=False,
+                url=req.url,
+                dependency_group=req.dependency_group,
+            )
+        )
+
+    res = resolve_requirements(
+        pseudo_runtime,
+        allow_network=allow_network,
+        python_version=python_version,
+        target_platform=target_platform,
+        locked_packages=locked_packages,
+    )
+    if not res.packages:
+        return {
+            "nodes": [],
+            "edges": [],
+            "groups": res.dependency_groups,
+            "unresolved": res.unresolved_packages,
+            "failure_reasons": res.failure_reasons,
+        }
+
+    from app.analyzers.graph_builder import build_dependency_graph
+
+    gd = build_dependency_graph(res)
+    runtime_set = runtime_packages or set()
+    nodes = []
+    for pkg_name, pkg in sorted(res.packages.items()):
+        nodes.append(
+            {
+                "id": f"grp:{pkg_name}",
+                "name": pkg_name,
+                "ecosystem": "pypi",
+                "specifier": pkg.specifier,
+                "resolved_version": pkg.version,
+                "is_direct": pkg.is_direct,
+                "depth": gd.depths.get(pkg_name, 1 if pkg.is_direct else 2),
+                "source": pkg.source,
+                "dependency_scope": "development" if pkg_name not in runtime_set else "shared_group",
+                "dependency_group": group_by_pkg.get(pkg_name, "optional"),
+                "vulnerability_count": 0,
+                "latest_version": None,
+                "is_outdated": False,
+                "pypi_metadata": {},
+            }
+        )
+    edges = []
+    for idx, (parent, child, expr) in enumerate(res.edges):
+        edges.append(
+            {
+                "id": f"grpedge:{idx}:{parent or 'root'}->{child}",
+                "parent_node_id": f"grp:{parent}" if parent else None,
+                "child_node_id": f"grp:{child}",
+                "parent_name": parent,
+                "child_name": child,
+                "constraint_expr": expr,
+                "edge_type": "group_direct" if parent is None else "group_transitive",
+                "extras": [],
+                "environment_marker": None,
+            }
+        )
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "groups": {r.dependency_group or "optional": 0 for r in optional_reqs},
+        "resolution_success": res.success,
+        "unresolved": res.unresolved_packages,
+        "failure_reasons": res.failure_reasons,
+    }
 
 
 def parse_pip_report_json(

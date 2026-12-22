@@ -4,7 +4,7 @@ import { AppProviders } from "@/components/providers";
 import { AppShell } from "@/components/app-shell";
 
 export const metadata: Metadata = {
-  title: "Dependency Time Machine",
+  title: "DepInsight",
   description: "Predictive Software Reliability & Upgrade Intelligence",
 };
 

@@ -21,6 +21,8 @@ class PackageNodeDTO(BaseModel):
     vulnerability_count: int = 0
     latest_version: str | None = None
     is_outdated: bool = False
+    dependency_scope: str = "runtime"
+    dependency_group: str | None = None
 
 
 class DependencyEdgeDTO(BaseModel):
@@ -43,6 +45,11 @@ class GraphResponse(BaseModel):
     nodes: list[PackageNodeDTO]
     edges: list[DependencyEdgeDTO]
     stats: dict
+    graph_status: str = "available"
+    status_message: str = ""
+    group_nodes: list[dict] = Field(default_factory=list)
+    group_edges: list[dict] = Field(default_factory=list)
+    unresolved_details: list[dict] = Field(default_factory=list)
 
 
 class SnapshotDiffResponse(BaseModel):
@@ -92,6 +99,8 @@ class PackageVersionComparison(BaseModel):
     snapshot_id: UUID
     package_name: str
     current_version: str | None = None
+    compared_version: str | None = None
+    compatibility_status: str = "candidate_unavailable"
     available_versions: list[str] = Field(default_factory=list)
     latest_version: str | None = None
     metadata_error: str | None = None

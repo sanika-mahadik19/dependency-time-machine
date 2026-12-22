@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 from app.risk.rules import StaticRiskInput, evaluate_observed_risk, evaluate_static_risk
+from app.services.scenario_service import _has_historical_major_failure
 
 
 def test_worked_example_a_clean_patch() -> None:
@@ -67,3 +70,35 @@ def test_observed_risk_separation() -> None:
     )
     assert lvl == "medium"
     assert reasons[0]["rule_id"] == "OBS_PARTIAL_COVERAGE_OR_VULN"
+
+
+def test_observed_risk_is_incomplete_without_target_osv_verification() -> None:
+    level, reasons = evaluate_observed_risk(
+        install_exit_code=0,
+        test_error_count=0,
+        newly_failing_count=0,
+        unexecuted_tests_count=0,
+        unresolved_high_crit_vulns=0,
+        vulnerability_scan_status="not_requested",
+    )
+    assert level == "medium"
+    assert reasons[0]["rule_id"] == "OBS_PARTIAL_COVERAGE_OR_VULN"
+    assert "target OSV scan status=not_requested" in reasons[0]["summary"]
+
+
+def test_historical_major_failure_matches_same_package_and_major_only() -> None:
+    previous = SimpleNamespace(
+        resolution_result={
+            "package_transitions": [
+                {"package": "Requests", "proposed_version": "3.1.0"}
+            ]
+        },
+        target_packages={"requests": ">=3"},
+    )
+    unrelated = SimpleNamespace(
+        resolution_result={"package_transitions": [{"package": "urllib3", "proposed_version": "3.1.0"}]},
+        target_packages={},
+    )
+    assert _has_historical_major_failure({"requests": 3}, [unrelated, previous])
+    assert not _has_historical_major_failure({"requests": 4}, [previous])
+    assert not _has_historical_major_failure({"urllib3": 3}, [previous])

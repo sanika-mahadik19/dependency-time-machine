@@ -52,15 +52,29 @@ export default function PortfolioScenariosPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    let active = true;
+    dtmApi
+      .listRepositories()
+      .then((repoList) => {
+        if (!active) return;
+        setRepos(repoList.items);
+        setSelectedRepo((prev) => prev || repoList.items[0]?.id || "");
+      })
+      .catch(() => {
+        // Scenario list error handler handles auth/network error banner
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const loadAll = useCallback(async () => {
     try {
-      const [scList, repoList] = await Promise.all([
-        dtmApi.listPortfolioScenarios({ status: statusFilter || undefined }),
-        dtmApi.listRepositories(),
-      ]);
+      const scList = await dtmApi.listPortfolioScenarios({
+        status: statusFilter || undefined,
+      });
       setScenarios(scList);
-      setRepos(repoList.items);
-      setSelectedRepo((prev) => prev || repoList.items[0]?.id || "");
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load upgrade scenarios");
@@ -75,13 +89,23 @@ export default function PortfolioScenariosPage() {
 
   useEffect(() => {
     if (!selectedRepo) return;
+    let active = true;
     dtmApi
       .getRepository(selectedRepo)
       .then((detail) => {
+        if (!active) return;
         setRepoDetail(detail);
         setSnapshotId(detail.snapshots[0]?.id || "");
       })
-      .catch(() => setRepoDetail(null));
+      .catch((err) => {
+        if (!active) return;
+        setRepoDetail(null);
+        setSnapshotId("");
+        setError(err instanceof Error ? err.message : "Failed to load repository snapshots");
+      });
+    return () => {
+      active = false;
+    };
   }, [selectedRepo]);
 
   useEffect(() => {
@@ -89,9 +113,11 @@ export default function PortfolioScenariosPage() {
       setSnapshotNodes([]);
       return;
     }
+    let active = true;
     dtmApi
       .getSnapshotGraph(snapshotId)
       .then((g) => {
+        if (!active) return;
         setSnapshotNodes(g.nodes);
         const firstDirect = g.nodes.find((n) => n.is_direct) || g.nodes[0];
         if (firstDirect) {
@@ -105,7 +131,14 @@ export default function PortfolioScenariosPage() {
           );
         }
       })
-      .catch(() => setSnapshotNodes([]));
+      .catch((err) => {
+        if (!active) return;
+        setSnapshotNodes([]);
+        setError(err instanceof Error ? err.message : "Failed to load snapshot packages");
+      });
+    return () => {
+      active = false;
+    };
   }, [snapshotId]);
 
   useEffect(() => {
@@ -122,10 +155,18 @@ export default function PortfolioScenariosPage() {
     if (Array.isArray(cached) && cached.length > 0) {
       setSuggestedVersions(cached.slice(0, 12).map(String));
     } else {
+      let active = true;
       dtmApi
         .comparePackageVersions(snapshotId, pkgName)
-        .then((cmp) => setSuggestedVersions(cmp.available_versions.slice(0, 12)))
-        .catch(() => setSuggestedVersions([]));
+        .then((cmp) => {
+          if (active) setSuggestedVersions(cmp.available_versions.slice(0, 12));
+        })
+        .catch(() => {
+          if (active) setSuggestedVersions([]);
+        });
+      return () => {
+        active = false;
+      };
     }
   }, [snapshotId, pkgName, snapshotNodes]);
 

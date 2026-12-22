@@ -3,8 +3,8 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import Image from "next/image";
-import { History, Lock, Mail, User } from "lucide-react";
+import { ArrowRight, Eye, EyeOff, Lock, Mail, ShieldCheck, User } from "lucide-react";
+import { AuthHero } from "@/components/auth-hero";
 import { useAuth, useToast } from "@/components/providers";
 import { dtmApi } from "@/lib/api-client";
 
@@ -16,6 +16,8 @@ export default function RegisterPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
+  const [showConfirm, setShowConfirm] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -48,7 +50,7 @@ export default function RegisterPage() {
         password,
       });
       setAuthenticatedUser(res.user);
-      showToast("Account created", "success", "Welcome to Dependency Time Machine.");
+      showToast("Account created", "success", "Welcome to DepInsight.");
       router.replace("/");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Registration failed.");
@@ -58,49 +60,23 @@ export default function RegisterPage() {
   };
 
   return (
-    <div className="grid min-h-screen bg-slate-950 text-slate-100 lg:grid-cols-2">
-      <div className="hidden flex-col justify-between border-r border-slate-800/80 bg-gradient-to-br from-slate-950 via-[#0d1527] to-indigo-950/60 p-10 lg:flex">
-        <div className="flex items-center gap-3">
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white">
-            <History className="h-5 w-5" />
-          </span>
-          <div>
-            <div className="text-base font-bold text-white">Dependency Time Machine</div>
-            <div className="text-xs text-sky-400">Workspace Onboarding</div>
-          </div>
-        </div>
+    <main className="grid min-h-screen bg-[#040813] text-slate-100 lg:grid-cols-12">
+      <section className="lg:col-span-7">
+        <AuthHero mode="register" />
+      </section>
 
-        <div className="space-y-6">
-          <Image
-            src="/images/sandbox-isolation.svg"
-            alt="Isolated Docker sandbox test architecture diagram"
-            width={420}
-            height={200}
-            unoptimized
-            className="w-full max-w-lg rounded-2xl border border-slate-800 shadow-2xl"
-          />
-          <div className="max-w-lg space-y-2">
-            <h1 className="text-2xl font-bold text-white">
-              Evidence-backed dependency upgrade verification.
-            </h1>
+      <section className="flex items-center justify-center bg-[#060b19] p-6 sm:p-10 lg:col-span-5">
+        <div className="w-full max-w-md space-y-6 rounded-2xl border border-slate-800/90 bg-[#0b1325]/90 p-7 shadow-2xl shadow-sky-950/30 backdrop-blur sm:p-8">
+          <div className="space-y-1.5">
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-cyan-400">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              Workspace Registration
+            </div>
+            <h2 className="text-2xl font-bold tracking-tight text-white">
+              Create workspace account
+            </h2>
             <p className="text-sm text-slate-400">
-              Your workspace keeps repositories isolated per account and records immutable review
-              audit trails for every upgrade approval.
-            </p>
-          </div>
-        </div>
-
-        <p className="text-xs text-slate-500">
-          Passwords are hashed server-side using scrypt and backed by HttpOnly session cookies.
-        </p>
-      </div>
-
-      <div className="flex items-center justify-center p-6 sm:p-10">
-        <div className="w-full max-w-md space-y-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-8 shadow-2xl">
-          <div>
-            <h2 className="text-2xl font-bold text-white">Create account</h2>
-            <p className="mt-1 text-sm text-slate-400">
-              Start analyzing Python repositories and upgrade scenarios.
+              Start analyzing Python repositories, vulnerability findings, and upgrade scenarios.
             </p>
           </div>
 
@@ -127,7 +103,7 @@ export default function RegisterPage() {
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
                   placeholder="Sanika Mahadik"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2 pl-10 pr-3 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950/90 py-2.5 pl-10 pr-3 text-sm text-white placeholder-slate-500 transition focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/20"
                 />
               </div>
             </div>
@@ -146,7 +122,7 @@ export default function RegisterPage() {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="sanika@example.com"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2 pl-10 pr-3 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950/90 py-2.5 pl-10 pr-3 text-sm text-white placeholder-slate-500 transition focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/20"
                 />
               </div>
             </div>
@@ -159,14 +135,22 @@ export default function RegisterPage() {
                 <Lock className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
                 <input
                   id="reg-password"
-                  type="password"
+                  type={showPassword ? "text" : "password"}
                   autoComplete="new-password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Create a strong password"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2 pl-10 pr-3 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950/90 py-2.5 pl-10 pr-10 text-sm text-white placeholder-slate-500 transition focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/20"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  className="absolute right-2.5 top-2 rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-400"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
               </div>
             </div>
 
@@ -178,34 +162,46 @@ export default function RegisterPage() {
                 <Lock className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
                 <input
                   id="reg-confirm"
-                  type="password"
+                  type={showConfirm ? "text" : "password"}
                   autoComplete="new-password"
                   required
                   value={confirmPassword}
                   onChange={(e) => setConfirmPassword(e.target.value)}
                   placeholder="Repeat password"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2 pl-10 pr-3 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950/90 py-2.5 pl-10 pr-10 text-sm text-white placeholder-slate-500 transition focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/20"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowConfirm((prev) => !prev)}
+                  aria-label={showConfirm ? "Hide confirm password" : "Show confirm password"}
+                  className="absolute right-2.5 top-2 rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-400"
+                >
+                  {showConfirm ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
               </div>
             </div>
 
             <button
               type="submit"
               disabled={submitting}
-              className="w-full rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-50"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-500 px-4 py-2.5 text-sm font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:from-cyan-300 hover:to-sky-400 focus:outline-none focus:ring-2 focus:ring-cyan-400 disabled:opacity-50"
             >
-              {submitting ? "Creating account..." : "Create workspace account"}
+              <span>{submitting ? "Creating account..." : "Create workspace account"}</span>
+              {!submitting && <ArrowRight className="h-4 w-4" />}
             </button>
           </form>
 
-          <p className="text-center text-sm text-slate-400">
+          <div className="border-t border-slate-800/80 pt-4 text-center text-sm text-slate-400">
             Already have an account?{" "}
-            <Link href="/login" className="font-medium text-sky-400 hover:text-sky-300">
+            <Link
+              href="/login"
+              className="font-semibold text-cyan-400 transition hover:text-cyan-300"
+            >
               Sign in
             </Link>
-          </p>
+          </div>
         </div>
-      </div>
-    </div>
+      </section>
+    </main>
   );
 }

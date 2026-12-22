@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Image from "next/image";
 import { LogOut, Moon, RefreshCw, Shield, Sun } from "lucide-react";
 import { useAuth, useTheme, useToast } from "@/components/providers";
@@ -20,7 +20,14 @@ export default function SettingsPage() {
   const [refreshingProfile, setRefreshingProfile] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!editingProfile && user?.full_name) {
+      setFullName(user.full_name);
+    }
+  }, [editingProfile, user?.full_name]);
+
   const handleRefreshProfile = async () => {
+    setError(null);
     setRefreshingProfile(true);
     try {
       const fresh = await refreshUser();
@@ -64,6 +71,16 @@ export default function SettingsPage() {
   const handleChangePassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (
+      newPassword.length < 8 ||
+      !/[A-Za-z]/.test(newPassword) ||
+      !/[^A-Za-z\s]/.test(newPassword)
+    ) {
+      const msg =
+        "New password must be at least 8 characters and include a letter plus a number or symbol.";
+      setError(msg);
+      return;
+    }
     setSavingPassword(true);
     try {
       await dtmApi.updateMe({
@@ -82,12 +99,13 @@ export default function SettingsPage() {
     }
   };
 
-  const initials = (user?.full_name || "U")
-    .split(" ")
-    .filter(Boolean)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase())
-    .join("");
+  const initials =
+    (user?.full_name || "U")
+      .split(" ")
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((p) => p[0]?.toUpperCase())
+      .join("") || "U";
 
   return (
     <div className="space-y-8">
@@ -177,14 +195,14 @@ export default function SettingsPage() {
                   required
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                 />
               </div>
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={handleCancelEdit}
-                  className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-medium dark:border-slate-700"
+                  className="rounded-xl border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 dark:border-slate-700 dark:text-slate-200"
                 >
                   Cancel
                 </button>
@@ -238,7 +256,7 @@ export default function SettingsPage() {
                 autoComplete="current-password"
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
+                className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
               />
             </div>
             <div>
@@ -251,7 +269,7 @@ export default function SettingsPage() {
                 autoComplete="new-password"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
+                className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
               />
             </div>
           </div>

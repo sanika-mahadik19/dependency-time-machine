@@ -548,6 +548,49 @@ def test_huggingface_fallback_osv_incomplete_honesty_and_tool_error_sanitization
         assert "internal error" in err_json["error"].lower()
 
 
+def test_fallback_does_not_claim_zero_findings_for_mixed_scan_status(
+        monkeypatch: pytest.MonkeyPatch,
+) -> None:
+        repo_id = uuid.uuid4()
+
+        def fake_tool(_db, _user, tool_name: str, _args: dict, _pending_actions: list) -> str:
+            if tool_name == "list_repositories":
+                return json.dumps({"repositories": [{"id": str(repo_id)}]})
+            if tool_name == "get_repository_summary":
+                return json.dumps(
+                    {
+                        "name": "mixed-scan-repo",
+                        "osv_scan_status": "available",
+                        "outdated_direct_count": 0,
+                        "total_dependencies": 4,
+                    }
+                )
+            if tool_name == "get_vulnerabilities":
+                return json.dumps(
+                    {
+                        "items": [],
+                        "scan_summary": {
+                            "complete_scans": 1,
+                            "incomplete_or_not_requested_scans": 1,
+                        },
+                    }
+                )
+            raise AssertionError(f"Unexpected chat tool: {tool_name}")
+
+        monkeypatch.setattr(chat_service, "execute_chat_tool", fake_tool)
+        reply, *_ = chat_service._fallback_answer(
+            None,
+            SimpleNamespace(),
+            user_text="Do I have any CVEs?",
+            repo_id=repo_id,
+            beginner_mode=False,
+            reason="provider unavailable",
+        )
+
+        assert "cannot confirm zero vulnerabilities" in reply.lower()
+        assert "0 advisories matched" not in reply.lower()
+
+
 def test_confirm_action_message_binding_and_failure_recovery(
     chat_env,
     monkeypatch: pytest.MonkeyPatch,

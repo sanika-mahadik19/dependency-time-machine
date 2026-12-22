@@ -684,26 +684,40 @@ def get_scenario_test_runs(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    require_scenario_access(db, scenario_id, current_user)
+    sc = require_scenario_access(db, scenario_id, current_user)
     runs = db.scalars(select(TestRun).where(TestRun.scenario_id == scenario_id)).all()
     by_role = {r.run_role: r for r in runs}
     base = by_role.get("baseline")
     upg = by_role.get("upgraded")
+    base_ok = base is not None and (base.env_metadata or {}).get("install_exit_code", 0) == 0
+    upg_ok = upg is not None and (upg.env_metadata or {}).get("install_exit_code", 0) == 0
     diff = diff_test_suites(
         base.test_cases if base else [],
         upg.test_cases if upg else [],
+        baseline_ran=base_ok,
+        upgraded_ran=upg_ok,
     )
     return {
         "baseline": _serialize_run(base) if base else None,
         "upgraded": _serialize_run(upg) if upg else None,
         "newly_failing": [c.__dict__ for c in diff.newly_failing],
+        "newly_errored": [c.__dict__ for c in diff.newly_errored],
         "newly_passing": [c.__dict__ for c in diff.newly_passing],
         "preexisting_failures": [c.__dict__ for c in diff.preexisting_failures],
+        "preexisting_errors": [c.__dict__ for c in diff.preexisting_errors],
+        "fixed_failures": [c.__dict__ for c in diff.fixed_failures],
+        "fixed_errors": [c.__dict__ for c in diff.fixed_errors],
         "unexecuted_tests": upg.unexecuted_tests if upg else [],
+        "uncomparable_tests": diff.uncomparable_tests,
+        "collection_changed": diff.collection_changed,
+        "comparison_status": diff.comparison_status if (base or upg) else "unavailable",
+        "comparison_note": diff.comparison_note if (base or upg) else "No sandbox test runs recorded yet.",
+        "statuses": (sc.resolution_result or {}).get("statuses", {}),
     }
 
 
 def _serialize_run(r: TestRun) -> dict:
+    meta = r.env_metadata or {}
     return {
         "id": str(r.id),
         "run_role": r.run_role,
@@ -716,7 +730,15 @@ def _serialize_run(r: TestRun) -> dict:
         "failed_count": r.failed_count,
         "error_count": r.error_count,
         "skipped_count": r.skipped_count,
+        "deselected_count": meta.get("deselected_count", 0),
         "unexecuted_tests": r.unexecuted_tests,
+        "install_exit_code": meta.get("install_exit_code", 0),
+        "install_status": meta.get("install_status", "completed" if meta.get("install_exit_code", 0) == 0 else "failed"),
+        "discovery_status": meta.get("discovery_status", "discovered"),
+        "timeout_occurred": meta.get("timeout_occurred", False),
+        "error_categories": meta.get("error_categories", []),
+        "stdout_excerpt": meta.get("stdout_excerpt", ""),
+        "stderr_excerpt": meta.get("stderr_excerpt", ""),
         "logs_excerpt": r.logs_excerpt,
     }
 

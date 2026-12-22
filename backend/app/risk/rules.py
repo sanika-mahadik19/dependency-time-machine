@@ -254,21 +254,39 @@ def evaluate_observed_risk(
     newly_failing_count: int,
     unexecuted_tests_count: int,
     unresolved_high_crit_vulns: int,
+    baseline_error_count: int = 0,
+    newly_errored_count: int | None = None,
+    comparison_status: str = "comparable",
+    discovery_status: str = "discovered",
+    timeout_occurred: bool = False,
+    vulnerability_scan_status: str = "available",
 ) -> tuple[RiskLevelStr, list[dict]]:
     """Evaluate post-simulation observed risk strictly from sandbox TestRun outcomes."""
-    if install_exit_code != 0 or (newly_failing_count >= 1 and test_error_count > 0) or test_error_count > 0:
+    effective_new_errors = (
+        newly_errored_count
+        if newly_errored_count is not None
+        else max(0, test_error_count - baseline_error_count)
+    )
+    if (
+        install_exit_code != 0
+        or timeout_occurred
+        or discovery_status == "collection_failed"
+        or effective_new_errors > 0
+        or (newly_failing_count >= 1 and test_error_count > 0 and baseline_error_count == 0)
+    ):
         return (
             "critical",
             [
                 {
                     "rule_id": "OBS_INSTALL_OR_COLLECT_FAIL",
-                    "signal_name": "Install or Collection Failure",
+                    "signal_name": "Install, Timeout, or New Setup Failure",
                     "points": 0,
                     "evidence_type": "observed",
                     "evidence_refs": [],
                     "summary": (
                         f"Install exit_code={install_exit_code}, "
-                        f"collection/error_count={test_error_count}, newly_failing={newly_failing_count}"
+                        f"timeout={timeout_occurred}, discovery={discovery_status}, "
+                        f"new_errors={effective_new_errors}, newly_failing={newly_failing_count}"
                     ),
                 }
             ],
@@ -289,7 +307,36 @@ def evaluate_observed_risk(
             ],
         )
 
-    if unexecuted_tests_count > 0 or unresolved_high_crit_vulns > 0:
+    if (
+        test_error_count > 0
+        and baseline_error_count > 0
+        and effective_new_errors == 0
+    ):
+        return (
+            "medium",
+            [
+                {
+                    "rule_id": "OBS_PREEXISTING_SETUP_ERRORS",
+                    "signal_name": "Pre-Existing Test Setup Errors",
+                    "points": 0,
+                    "evidence_type": "observed",
+                    "evidence_refs": [],
+                    "summary": (
+                        f"Both runs encountered the same pre-existing test setup errors ({test_error_count}). "
+                        "No new failures were detected among comparable executed tests. "
+                        "Upgrade safety is not fully verified."
+                    ),
+                }
+            ],
+        )
+
+    if (
+        unexecuted_tests_count > 0
+        or unresolved_high_crit_vulns > 0
+        or comparison_status != "comparable"
+        or discovery_status == "empty_test_suite"
+        or vulnerability_scan_status != "available"
+    ):
         return (
             "medium",
             [
@@ -300,8 +347,10 @@ def evaluate_observed_risk(
                     "evidence_type": "observed",
                     "evidence_refs": [],
                     "summary": (
-                        f"0 newly failing tests, but {unexecuted_tests_count} suite tests were not run "
-                        f"and {unresolved_high_crit_vulns} high/critical OSV advisories remain"
+                        f"0 newly failing tests, but comparison={comparison_status}, "
+                        f"discovery={discovery_status}, {unexecuted_tests_count} unexecuted tests, "
+                        f"{unresolved_high_crit_vulns} unresolved high/critical OSV advisories, "
+                        f"and target OSV scan status={vulnerability_scan_status}"
                     ),
                 }
             ],

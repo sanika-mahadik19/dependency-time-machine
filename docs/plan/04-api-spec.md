@@ -41,9 +41,9 @@
 | Method | Path | Request / Query | Response Model | Codes |
 |---|---|---|---|---|
 | `GET` | `/repositories/{repo_id}/snapshots` | Query: `limit`, `offset` | `200 PaginatedResponse[SnapshotSummary]` | `200, 404` |
-| `GET` | `/snapshots/{snapshot_id}/graph` | Query: `depth` (int), `package` (filter), `include_vulns` (bool) | `200 GraphResponse` (`nodes: list[PackageNodeDTO]`, `edges: list[DependencyEdgeDTO]`, `stats`) | `200, 404` |
+| `GET` | `/snapshots/{snapshot_id}/graph` | Query: `depth` (int), `package` (filter), `include_vulns` (bool) | `200 GraphResponse` (`nodes`, `edges`, `stats`, `graph_status`, `status_message`, `group_nodes`, `group_edges`, `unresolved_details`) | `200, 404` |
 | `GET` | `/snapshots/diff` | Query: `base_snapshot_id`, `target_snapshot_id` | `200 SnapshotDiffResponse` (`added`, `removed`, `upgraded`, `downgraded`, `unchanged_count`, `edge_changes`) | `200, 400, 404` |
-| `GET` | `/snapshots/{snapshot_id}/packages/{package_name}/versions` | — | `200 PackageVersionComparison` (`current_version`, `available_versions`, `latest_version`, `api_changes`, `osv_advisories`, `blast_radius`) | `200, 404` |
+| `GET` | `/snapshots/{snapshot_id}/packages/{package_name}/versions` | Optional query: `target_version` (PEP 440 version; invalid values return `422`) | `200 PackageVersionComparison` (`current_version`, `compared_version`, `compatibility_status`, `available_versions`, `latest_version`, `api_changes`, `osv_advisories`, `blast_radius`) | `200, 404, 422` |
 | `GET` | `/snapshots/{snapshot_id}/usages` | Query: `package_name` | `200 list[ApiUsageDTO]` | `200, 404` |
 
 ### 2.4 Scenarios, Simulation, Findings & Recommendations
@@ -58,7 +58,7 @@
 | `GET` | `/scenarios/{scenario_id}/test-runs` | — | `200 TestRunComparisonResponse` (`baseline`, `upgraded`, `newly_failing`, `newly_passing`, `unexecuted_tests`) | `200, 404` |
 | `GET` | `/scenarios/{scenario_id}/findings` | Query: `evidence_type`, `severity`, `category` | `200 list[FindingDTO]` | `200, 404` |
 | `GET` | `/scenarios/{scenario_id}/recommendations` | — | `200 list[RecommendationDTO]` | `200, 404` |
-| `GET` | `/scenarios/{scenario_id}/report` | Query: `format`: `'json' \| 'markdown'` | `200 ReportExportResponse` (strictly partitioned into Observed Evidence, Static Analysis, Inferred Summary & Limitations) | `200, 404` |
+| `GET` | `/scenarios/{scenario_id}/report` | Query: `format`: `'json' \| 'markdown'` | `200 ReportExportResponse` (beginner-friendly summary plus strictly partitioned Observed Evidence, Static Analysis, Inferred Summary & Limitations; incomplete verification remains explicit) | `200, 404` |
 
 ### 2.5 Approvals & GitHub Webhooks
 | Method | Path | Request Model | Response Model | Codes |
@@ -69,7 +69,7 @@
 
 ---
 
-The graph response `stats` includes `resolution_success`, `unresolved_count`, `conflict_count`, `unresolved_packages`, `resolution_conflicts`, `resolution_failures`, `unsupported_manifests`, and `resolution_environment` in addition to graph counts. A completed ingestion job may still contain an incomplete dependency resolution; clients must use `resolution_success` rather than infer completeness from the job status.
+The graph response `stats` includes `resolution_success`, `unresolved_count`, `conflict_count`, `unresolved_packages`, `resolution_conflicts`, `resolution_failures`, `manifest_warnings`, `unsupported_manifests`, and `resolution_environment` in addition to graph counts. Resolver failures, manifest-parser warnings, and unsupported manifests are separate diagnostic categories; a completed ingestion job may still contain incomplete dependency analysis, so clients must use `resolution_success` rather than infer completeness from the job status.
 
 ## 3. Core Pydantic v2 Schema Definitions
 

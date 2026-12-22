@@ -3,6 +3,8 @@ from __future__ import annotations
 import logging
 import time
 from collections import OrderedDict
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from copy import deepcopy
 from threading import Lock
 from typing import Any
@@ -16,8 +18,8 @@ logger = logging.getLogger(__name__)
 PYPI_BASE_URL = "https://pypi.org/pypi"
 PYPI_TIMEOUT_SECONDS = 5.0
 PYPI_MAX_ATTEMPTS = 3
-PYPI_CACHE_TTL_SECONDS = 300.0
-PYPI_CACHE_MAX_ENTRIES = 512
+PYPI_CACHE_TTL_SECONDS = 900.0
+PYPI_CACHE_MAX_ENTRIES = 1024
 _cache: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
 _cache_lock = Lock()
 _ORIGINAL_HTTPX_GET = httpx.get
@@ -99,6 +101,39 @@ def clear_pypi_cache() -> None:
     """Clear the process-local metadata cache, primarily for isolated tests."""
     with _cache_lock:
         _cache.clear()
+
+
+def _is_project_cached(package_name: str) -> bool:
+    url = f"{PYPI_BASE_URL}/{quote(package_name, safe='')}/json"
+    now = time.monotonic()
+    with _cache_lock:
+        cached = _cache.get(url)
+        return bool(cached and cached[0] > now)
+
+
+def warm_pypi_project_metadata(
+    package_names: Iterable[str],
+    *,
+    timeout: float = PYPI_TIMEOUT_SECONDS,
+    max_workers: int = 8,
+) -> None:
+    """Concurrently warm process-local PyPI project JSON cache for independent packages."""
+    unique = [pkg for pkg in dict.fromkeys(p.strip() for p in package_names if p and p.strip()) if not _is_project_cached(pkg)]
+    if len(unique) <= 1 or httpx.get is not _ORIGINAL_HTTPX_GET:
+        return
+
+    workers = max(1, min(max_workers, len(unique)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(fetch_pypi_project_metadata, pkg, timeout=timeout): pkg
+            for pkg in unique
+        }
+        for fut in as_completed(futures):
+            try:
+                fut.result()
+            except PyPIClientError:
+                # Errors will still be surfaced deterministically during resolution if needed.
+                pass
 
 
 def fetch_pypi_project_metadata(

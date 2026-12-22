@@ -8,7 +8,15 @@ import { PanelSkeleton } from "@/components/skeleton";
 import { dtmApi } from "@/lib/api-client";
 import type { GeneratedReportRecord, PortfolioReport, RepositorySummary } from "@/lib/types";
 
-const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL || "/api/v1";
+interface ReportPreviewState {
+  title: string;
+  markdown: string;
+  payloadHash: string;
+  overallStatus?: string;
+  summaryText?: string;
+  metrics?: Array<{ label: string; value: string }>;
+  nextAction?: string;
+}
 
 export default function ReportsPage() {
   const { showToast } = useToast();
@@ -18,11 +26,7 @@ export default function ReportsPage() {
   const [reportType, setReportType] = useState<"repository" | "portfolio">("repository");
   const [selectedRepoId, setSelectedRepoId] = useState("");
   const [generating, setGenerating] = useState(false);
-  const [preview, setPreview] = useState<{
-    title: string;
-    markdown: string;
-    payloadHash: string;
-  } | null>(null);
+  const [preview, setPreview] = useState<ReportPreviewState | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -49,6 +53,17 @@ export default function ReportsPage() {
     void loadReports();
   }, [loadReports]);
 
+  useEffect(() => {
+    if (!preview) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setPreview(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [preview]);
+
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
     setGenerating(true);
@@ -63,6 +78,12 @@ export default function ReportsPage() {
         title: created.title,
         markdown: created.markdown,
         payloadHash: created.payload_hash,
+        overallStatus: created.report_data.structured_report?.executive_summary?.overall_status,
+        summaryText: created.report_data.structured_report?.executive_summary?.summary,
+        nextAction:
+          created.report_data.structured_report?.executive_summary?.overall_status
+            ? "Review vulnerabilities and unresolved dependencies in the repository workbench before merging upgrades."
+            : undefined,
       });
       await loadReports();
     } catch (err) {
@@ -79,32 +100,49 @@ export default function ReportsPage() {
     format: "pdf" | "markdown" | "json"
   ) => {
     try {
-      const resp = await fetch(`${API_BASE}/reports/${reportId}/download?format=${format}`, {
-        credentials: "include",
-      });
-      if (!resp.ok) {
-        throw new Error(`Download failed (HTTP ${resp.status})`);
-      }
-      const blob = await resp.blob();
+      const blob = await dtmApi.downloadGeneratedReport(reportId, format);
       const url = URL.createObjectURL(blob);
       const ext = format === "markdown" ? "md" : format;
       const a = document.createElement("a");
       a.href = url;
-      a.download = `dtm-report-${reportId.slice(0, 8)}.${ext}`;
+      a.download = `depinsight-report-${reportId.slice(0, 8)}.${ext}`;
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Download failed");
+      const msg = err instanceof Error ? err.message : "Download failed";
+      setError(msg);
+      showToast("Download failed", "error", msg);
     }
   };
 
   const handleOpenScenarioPreview = async (item: PortfolioReport) => {
     try {
       const rep = await dtmApi.getScenarioReport(item.scenario_id);
+      const targetsText = Object.entries(item.target_packages)
+        .map(([k, v]) => `${k}${v}`)
+        .join(", ");
+      const testsText =
+        item.upgraded_passed !== null
+          ? `${item.upgraded_passed} passed / ${item.upgraded_failed ?? 0} failed`
+          : "Not executed";
       setPreview({
         title: `${item.repository_name} — ${item.scenario_name}`,
         markdown: rep.markdown,
         payloadHash: rep.payload_hash,
+        overallStatus: item.approval_status,
+        summaryText: `Target upgrade ${targetsText || "package"} (${item.status}).`,
+        metrics: [
+          { label: "Repository", value: item.repository_name },
+          { label: "Static Risk", value: `${item.static_risk_level ?? "—"} (${item.static_risk_score ?? 0} pts)` },
+          { label: "Observed Risk", value: item.observed_risk_level ?? "not run" },
+          { label: "Upgraded Tests", value: testsText },
+        ],
+        nextAction:
+          item.approval_status === "approved"
+            ? "Approved for rollout."
+            : item.approval_status === "rejected"
+              ? "Rejected; review findings before creating a new scenario."
+              : "Review sandbox evidence and approve or reject in Governance.",
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load report markdown");
@@ -226,6 +264,19 @@ export default function ReportsPage() {
                       {rep.title}
                     </span>
                   </div>
+                  {rep.report_data.structured_report?.executive_summary && (
+                    <div className="space-y-1 text-xs">
+                      <span className="inline-block rounded bg-amber-500/15 px-2 py-0.5 font-semibold text-amber-600 dark:text-amber-300">
+                        {rep.report_data.structured_report.executive_summary.overall_status ||
+                          "Status unavailable"}
+                      </span>
+                      {rep.report_data.structured_report.executive_summary.summary && (
+                        <p className="max-w-3xl text-slate-600 dark:text-slate-400">
+                          {rep.report_data.structured_report.executive_summary.summary}
+                        </p>
+                      )}
+                    </div>
+                  )}
                   <div className="font-mono text-[11px] text-slate-500">
                     {new Date(rep.created_at).toLocaleString()} • SHA-256:{" "}
                     {rep.payload_hash.slice(0, 16)}...
@@ -240,6 +291,14 @@ export default function ReportsPage() {
                         title: rep.title,
                         markdown: rep.markdown,
                         payloadHash: rep.payload_hash,
+                        overallStatus: rep.report_data.structured_report?.executive_summary?.overall_status,
+                        summaryText: rep.report_data.structured_report?.executive_summary?.summary,
+                        metrics: [
+                          { label: "Report Type", value: rep.report_type },
+                          { label: "Status", value: rep.status },
+                        ],
+                        nextAction:
+                          "Inspect unresolved dependencies and prioritized advisories in the Repository workbench.",
                       })
                     }
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
@@ -366,7 +425,7 @@ export default function ReportsPage() {
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-4 backdrop-blur-sm"
         >
-          <div className="flex max-h-[85vh] w-full max-w-3xl flex-col rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex max-h-[85vh] w-full max-w-3xl flex-col gap-4 overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-900">
             <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-3 dark:border-slate-800">
               <div>
                 <h3 className="text-lg font-semibold text-slate-900 dark:text-white">
@@ -384,9 +443,46 @@ export default function ReportsPage() {
                 Close
               </button>
             </div>
-            <pre className="mt-4 flex-1 overflow-auto whitespace-pre-wrap rounded-xl bg-slate-950 p-4 font-mono text-xs text-slate-200">
-              {preview.markdown}
-            </pre>
+
+            {(preview.overallStatus || preview.summaryText || preview.metrics?.length) && (
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs dark:border-slate-800 dark:bg-slate-950/70">
+                {preview.overallStatus && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-slate-500">Overall Outcome:</span>
+                    <span className="rounded bg-sky-500/15 px-2 py-0.5 font-semibold uppercase text-sky-500">
+                      {preview.overallStatus}
+                    </span>
+                  </div>
+                )}
+                {preview.summaryText && (
+                  <p className="text-sm text-slate-700 dark:text-slate-200">{preview.summaryText}</p>
+                )}
+                {preview.metrics && preview.metrics.length > 0 && (
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {preview.metrics.map((m) => (
+                      <div key={m.label} className="rounded-lg border border-slate-200 bg-white px-2.5 py-2 dark:border-slate-800 dark:bg-slate-900">
+                        <div className="text-[11px] text-slate-500">{m.label}</div>
+                        <div className="font-semibold text-slate-900 dark:text-white">{m.value}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {preview.nextAction && (
+                  <div className="text-slate-600 dark:text-slate-300">
+                    <strong>Recommended next step:</strong> {preview.nextAction}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <details className="text-xs">
+              <summary className="cursor-pointer font-medium text-sky-500 hover:underline">
+                View Complete Technical Report (Markdown)
+              </summary>
+              <pre className="mt-2 max-h-[45vh] overflow-auto whitespace-pre-wrap rounded-xl bg-slate-950 p-4 font-mono text-xs text-slate-200">
+                {preview.markdown}
+              </pre>
+            </details>
           </div>
         </div>
       )}

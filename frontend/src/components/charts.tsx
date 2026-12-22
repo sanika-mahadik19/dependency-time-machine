@@ -148,7 +148,7 @@ export function RiskDistributionBar({
             <ul className="mt-2 space-y-1">
               {inspectedEntry.data.packages.map((pkg, idx) => (
                 <li
-                  key={`${pkg.name}-${idx}`}
+                  key={`${pkg.repository_name}-${pkg.name}-${pkg.version || "unpinned"}-${idx}`}
                   className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]"
                 >
                   <span>

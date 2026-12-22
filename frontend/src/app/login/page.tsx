@@ -3,8 +3,8 @@
 import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import Image from "next/image";
-import { History, Lock, Mail, ShieldCheck } from "lucide-react";
+import { ArrowRight, Eye, EyeOff, Lock, Mail, ShieldCheck } from "lucide-react";
+import { AuthHero } from "@/components/auth-hero";
 import { useAuth, useToast } from "@/components/providers";
 import { dtmApi } from "@/lib/api-client";
 
@@ -14,6 +14,7 @@ export default function LoginPage() {
   const { showToast } = useToast();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -38,52 +39,23 @@ export default function LoginPage() {
   };
 
   return (
-    <div className="grid min-h-screen bg-slate-950 text-slate-100 lg:grid-cols-2">
-      <div className="hidden flex-col justify-between border-r border-slate-800/80 bg-gradient-to-br from-slate-950 via-[#0d1527] to-indigo-950/60 p-10 lg:flex">
-        <div className="flex items-center gap-3">
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 text-white">
-            <History className="h-5 w-5" />
-          </span>
-          <div>
-            <div className="text-base font-bold text-white">Dependency Time Machine</div>
-            <div className="text-xs text-sky-400">
-              Predictive Software Reliability &amp; Upgrade Intelligence
+    <main className="grid min-h-screen bg-[#040813] text-slate-100 lg:grid-cols-12">
+      <section className="lg:col-span-7">
+        <AuthHero mode="login" />
+      </section>
+
+      <section className="flex items-center justify-center bg-[#060b19] p-6 sm:p-10 lg:col-span-5">
+        <div className="w-full max-w-md space-y-6 rounded-2xl border border-slate-800/90 bg-[#0b1325]/90 p-7 shadow-2xl shadow-sky-950/30 backdrop-blur sm:p-8">
+          <div className="space-y-1.5">
+            <div className="inline-flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-cyan-400">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              Workspace Access
             </div>
-          </div>
-        </div>
-
-        <div className="space-y-6">
-          <Image
-            src="/images/hero-time-machine.svg"
-            alt="Temporal dependency graph showing baseline snapshots, static AST and OSV analysis, and isolated sandbox verification"
-            width={640}
-            height={420}
-            unoptimized
-            className="w-full max-w-xl rounded-2xl border border-slate-800 shadow-2xl"
-          />
-          <div className="max-w-lg space-y-2">
-            <h1 className="text-2xl font-bold text-white">
-              Simulate every Python upgrade before it breaks production.
-            </h1>
+            <h2 className="text-2xl font-bold tracking-tight text-white">
+              Sign in to workspace
+            </h2>
             <p className="text-sm text-slate-400">
-              Inspect historical dependency snapshots, OSV CVE advisories, AST API compatibility signals,
-              and non-root Docker sandbox test diffs behind session-protected governance.
-            </p>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2 text-xs text-slate-400">
-          <ShieldCheck className="h-4 w-4 text-emerald-400" />
-          <span>HttpOnly cookie sessions • Scoped repository access • Hardened sandbox runner</span>
-        </div>
-      </div>
-
-      <div className="flex items-center justify-center p-6 sm:p-10">
-        <div className="w-full max-w-md space-y-6 rounded-2xl border border-slate-800 bg-slate-900/70 p-8 shadow-2xl">
-          <div>
-            <h2 className="text-2xl font-bold text-white">Sign in to workspace</h2>
-            <p className="mt-1 text-sm text-slate-400">
-              Access your repositories, vulnerability alerts, and upgrade approvals.
+              Access your repositories, vulnerability findings, sandbox simulations, and approvals.
             </p>
           </div>
 
@@ -111,7 +83,7 @@ export default function LoginPage() {
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="sanika@example.com"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2 pl-10 pr-3 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950/90 py-2.5 pl-10 pr-3 text-sm text-white placeholder-slate-500 transition focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/20"
                 />
               </div>
             </div>
@@ -124,34 +96,46 @@ export default function LoginPage() {
                 <Lock className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
                 <input
                   id="login-password"
-                  type="password"
+                  type={showPassword ? "text" : "password"}
                   autoComplete="current-password"
                   required
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="Enter your password"
-                  className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2 pl-10 pr-3 text-sm text-white placeholder-slate-500 focus:border-sky-500 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950/90 py-2.5 pl-10 pr-10 text-sm text-white placeholder-slate-500 transition focus:border-cyan-400 focus:outline-none focus:ring-2 focus:ring-cyan-500/20"
                 />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  className="absolute right-2.5 top-2 rounded-lg p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 focus:outline-none focus:ring-2 focus:ring-cyan-400"
+                >
+                  {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                </button>
               </div>
             </div>
 
             <button
               type="submit"
               disabled={submitting}
-              className="w-full rounded-xl bg-sky-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-50"
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-400 to-sky-500 px-4 py-2.5 text-sm font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:from-cyan-300 hover:to-sky-400 focus:outline-none focus:ring-2 focus:ring-cyan-400 disabled:opacity-50"
             >
-              {submitting ? "Signing in..." : "Sign in"}
+              <span>{submitting ? "Signing in..." : "Sign in"}</span>
+              {!submitting && <ArrowRight className="h-4 w-4" />}
             </button>
           </form>
 
-          <p className="text-center text-sm text-slate-400">
+          <div className="border-t border-slate-800/80 pt-4 text-center text-sm text-slate-400">
             Need an account?{" "}
-            <Link href="/register" className="font-medium text-sky-400 hover:text-sky-300">
+            <Link
+              href="/register"
+              className="font-semibold text-cyan-400 transition hover:text-cyan-300"
+            >
               Create workspace account
             </Link>
-          </p>
+          </div>
         </div>
-      </div>
-    </div>
+      </section>
+    </main>
   );
 }

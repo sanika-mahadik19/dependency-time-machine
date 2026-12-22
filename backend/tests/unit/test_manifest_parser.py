@@ -276,10 +276,11 @@ source = app
     assert "requests" in {requirement.name for requirement in result.requirements}
 
 
-def test_setup_cfg_dependency_configuration_is_reported_as_unsupported(tmp_path: Path) -> None:
+def test_setup_cfg_static_dependency_configuration_is_parsed(tmp_path: Path) -> None:
     (tmp_path / "setup.cfg").write_text(
         """
 [options]
+python_requires = >=3.10
 install_requires =
     requests>=2
 
@@ -291,4 +292,58 @@ dev =
 
     result = parse_repository_manifests(tmp_path)
 
-    assert result.unsupported_manifests == ["setup.cfg"]
+    assert "setup.cfg" not in result.unsupported_manifests
+    assert result.requires_python == ">=3.10"
+    reqs = {r.name: r for r in result.requirements}
+    assert reqs["requests"].specifier == ">=2"
+    assert reqs["requests"].is_optional is False
+    assert reqs["pytest"].is_optional is True
+    assert reqs["pytest"].dependency_group == "dev"
+
+
+def test_setup_cfg_dependency_links_and_dynamic_setup_py_are_unsupported(tmp_path: Path) -> None:
+    (tmp_path / "setup.cfg").write_text(
+        """
+[options]
+dependency_links =
+    https://example.invalid/custom.whl
+"""
+    )
+    (tmp_path / "setup.py").write_text(
+        """
+from setuptools import setup
+with open("requirements.txt") as fh:
+    reqs = fh.read().splitlines()
+setup(name="dyn", install_requires=reqs)
+"""
+    )
+
+    result = parse_repository_manifests(tmp_path)
+
+    assert "setup.cfg" in result.unsupported_manifests
+    assert "setup.py" in result.unsupported_manifests
+
+
+def test_shim_setup_py_and_editable_self_in_dev_reqs_do_not_warn(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        """
+[project]
+name = "requests"
+dependencies = ["urllib3>=1.26,<3"]
+[project.optional-dependencies]
+socks = ["PySocks>=1.5.6"]
+"""
+    )
+    (tmp_path / "setup.py").write_text(
+        """
+from setuptools import setup
+setup()
+"""
+    )
+    (tmp_path / "requirements-dev.txt").write_text("-e .[socks]\npytest>=8\n")
+
+    result = parse_repository_manifests(tmp_path)
+
+    assert result.warnings == []
+    assert result.unsupported_manifests == []
+    assert [r.name for r in result.requirements if not r.is_optional] == ["urllib3"]

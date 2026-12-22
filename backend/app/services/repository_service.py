@@ -7,9 +7,11 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import uuid
 import zipfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -26,7 +28,7 @@ from app.analyzers.graph_builder import build_dependency_graph
 from app.analyzers.manifest_parser import parse_repository_manifests
 from app.analyzers.osv_client import query_osv_batch
 from app.analyzers.pypi_client import fetch_pypi_package_info
-from app.analyzers.resolver import resolve_requirements
+from app.analyzers.resolver import resolve_dependency_groups, resolve_requirements
 from app.config import get_settings
 from app.models.analysis import ApiUsage, VulnerabilityRecord
 from app.models.governance import Job
@@ -34,8 +36,10 @@ from app.models.graph import DependencyEdge, PackageNode
 from app.models.repository import Repository, Snapshot
 
 logger = logging.getLogger(__name__)
+_ORIGINAL_FETCH_PYPI_INFO = fetch_pypi_package_info
 MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 MAX_ARCHIVE_ENTRIES = 10_000
+
 
 @contextmanager
 def _git_auth_environment():
@@ -75,6 +79,7 @@ def _git_auth_environment():
         env["GIT_ASKPASS"] = str(helper_path)
 
         yield env
+
 
 def safe_delete_repository_storage(storage_path: str | Path) -> None:
     """Delete a repository directory only when it is canonically inside the configured root."""
@@ -327,6 +332,54 @@ def create_repository_record(
     return repo, job
 
 
+def _checkout_requested_commit(
+    checkout_dir: Path,
+    commit_sha: str,
+    git_env: dict[str, str],
+) -> None:
+    """Checkout a requested commit, fetching it explicitly if shallow history lacks it."""
+    base_cmd = ["git", "-C", str(checkout_dir)]
+
+    checkout_cmd = [*base_cmd, "checkout", "--force", commit_sha]
+
+    try:
+        subprocess.run(
+            checkout_cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=git_env,
+        )
+        return
+    except subprocess.CalledProcessError:
+        logger.info(
+            "Requested commit not present in shallow checkout; fetching it explicitly."
+        )
+
+    try:
+        subprocess.run(
+            [*base_cmd, "fetch", "--depth", "1", "origin", commit_sha],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            env=git_env,
+        )
+        subprocess.run(
+            checkout_cmd,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=git_env,
+        )
+    except subprocess.CalledProcessError as fetch_error:
+        raise RuntimeError(
+            "Unable to retrieve the requested repository commit. "
+            "Verify that the commit SHA exists and is accessible."
+        ) from fetch_error
+
 
 def _prepare_repo_checkout(
     repo: Repository,
@@ -373,19 +426,22 @@ def _prepare_repo_checkout(
                 if checkout_dir.exists():
                     shutil.rmtree(checkout_dir)
 
+                clone_cmd = [
+                    "git",
+                    "clone",
+                    "--depth",
+                    "1" if not commit_sha else "20",
+                ]
+                if not commit_sha:
+                    clone_cmd.extend(["--single-branch", "--no-tags"])
+                clone_cmd.extend([repo.source_uri, str(checkout_dir)])
+
                 subprocess.run(
-                    [
-                        "git",
-                        "clone",
-                        "--depth",
-                        "20",
-                        repo.source_uri,
-                        str(checkout_dir),
-                    ],
+                    clone_cmd,
                     check=True,
                     capture_output=True,
                     text=True,
-                    timeout=120,
+                    timeout=180,
                     env=git_env,
                 )
             else:
@@ -396,7 +452,7 @@ def _prepare_repo_checkout(
                         str(checkout_dir),
                         "fetch",
                         "--depth",
-                        "20",
+                        "1" if not commit_sha else "20",
                         "origin",
                     ],
                     check=True,
@@ -424,36 +480,23 @@ def _prepare_repo_checkout(
                         env=git_env,
                     )
 
-        if commit_sha:
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(checkout_dir),
-                    "checkout",
-                    "--force",
-                    commit_sha,
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-        elif repo.source_type == "git_url":
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(checkout_dir),
-                    "reset",
-                    "--hard",
-                    "origin/HEAD",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            if commit_sha:
+                _checkout_requested_commit(checkout_dir, commit_sha, git_env)
+            else:
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(checkout_dir),
+                        "reset",
+                        "--hard",
+                        "origin/HEAD",
+                    ],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
 
     else:
         raise ValueError(
@@ -502,6 +545,7 @@ def _prepare_repo_checkout(
         "Local directory snapshot",
     )
 
+
 def ingest_snapshot_sync(
     db: Session,
     repo: Repository,
@@ -511,9 +555,15 @@ def ingest_snapshot_sync(
     progress_callback: Callable[[str, int], None] | None = None,
 ) -> Snapshot:
     """Run manifest parsing, resolution, NetworkX graph build, AST scan, and OSV/PyPI enrichment."""
-    workdir, resolved_sha, commit_msg = _prepare_repo_checkout(repo, commit_sha)
+    t_total_start = time.monotonic()
     if progress_callback:
-        progress_callback("checkout_ready", 20)
+        progress_callback("cloning_repository", 10)
+
+    t0 = time.monotonic()
+    workdir, resolved_sha, commit_msg = _prepare_repo_checkout(repo, commit_sha)
+    checkout_ms = int((time.monotonic() - t0) * 1000)
+    if progress_callback:
+        progress_callback("discovering_manifests", 25)
 
     existing = db.scalar(
         select(Snapshot).where(
@@ -525,37 +575,78 @@ def ingest_snapshot_sync(
     if existing is not None:
         return existing
 
+    t0 = time.monotonic()
     parsed = parse_repository_manifests(workdir)
+    manifest_parse_ms = int((time.monotonic() - t0) * 1000)
     if progress_callback:
-        progress_callback("manifests_parsed", 30)
-        progress_callback("resolving_dependencies", 40)
+        progress_callback("parsing_dependencies", 45)
+        progress_callback("resolving_dependencies", 60)
 
     settings = get_settings()
+    t0 = time.monotonic()
     resolution = resolve_requirements(
         parsed.requirements,
         allow_network=allow_network,
         python_version=repo.python_version,
         target_platform=settings.resolution_target_platform,
         locked_packages=parsed.locked_packages,
+        project_requires_python=parsed.requires_python,
     )
+    resolution_ms = int((time.monotonic() - t0) * 1000)
     if parsed.unsupported_manifests:
         resolution.success = False
-        resolution.failure_reasons.extend(
-            f"Unsupported dependency manifest: {manifest}"
-            for manifest in parsed.unsupported_manifests
-        )
     if parsed.warnings:
         resolution.success = False
-        resolution.failure_reasons.extend(
-            f"Manifest parser warning: {warning}" for warning in parsed.warnings
-        )
     if progress_callback:
         progress_callback(
-            "dependencies_resolved" if resolution.success else "resolution_incomplete",
-            70,
+            "building_dependency_graph" if resolution.success else "resolution_incomplete",
+            75,
         )
-    graph_data = build_dependency_graph(resolution)
 
+    t0 = time.monotonic()
+    graph_data = build_dependency_graph(resolution)
+    group_graph = resolve_dependency_groups(
+        parsed.requirements,
+        runtime_packages=set(resolution.packages.keys()),
+        project_name=parsed.project_name,
+        allow_network=allow_network,
+        python_version=repo.python_version,
+        target_platform=settings.resolution_target_platform,
+        locked_packages=parsed.locked_packages,
+    )
+    graph_build_ms = int((time.monotonic() - t0) * 1000)
+
+    # Fetch direct dependency PyPI summary metadata concurrently (or sequentially if monkeypatched)
+    t0 = time.monotonic()
+    direct_names = [
+        pkg_name
+        for pkg_name, pkg in resolution.packages.items()
+        if allow_network and pkg.is_direct
+    ]
+    pypi_meta_map: dict[str, dict] = {}
+    if direct_names:
+        if fetch_pypi_package_info is _ORIGINAL_FETCH_PYPI_INFO and len(direct_names) > 1:
+            workers = min(8, len(direct_names))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(fetch_pypi_package_info, pkg_name): pkg_name
+                    for pkg_name in direct_names
+                }
+                for fut in as_completed(futures):
+                    pkg_name = futures[fut]
+                    try:
+                        pypi_meta_map[pkg_name] = fut.result()
+                    except Exception:
+                        pypi_meta_map[pkg_name] = {}
+        else:
+            for pkg_name in direct_names:
+                pypi_meta_map[pkg_name] = fetch_pypi_package_info(pkg_name)
+    pypi_enrich_ms = int((time.monotonic() - t0) * 1000)
+
+    if progress_callback:
+        progress_callback("scanning_code_and_pypi", 82)
+
+    t_persist_start = time.monotonic()
     snapshot = Snapshot(
         repository_id=repo.id,
         commit_sha=resolved_sha,
@@ -570,6 +661,12 @@ def ingest_snapshot_sync(
             "failure_reasons": resolution.failure_reasons,
             "unresolved_packages": resolution.unresolved_packages,
             "environment": resolution.environment,
+            "requires_python": parsed.requires_python,
+            "dependency_groups": resolution.dependency_groups,
+            "default_dependency_groups": parsed.default_dependency_groups,
+            "optional_dependency_count": len(resolution.optional_requirements),
+            "optional_requirements": resolution.optional_requirements,
+            "group_graph": group_graph,
             "packages": {
                 k: {
                     "version": v.version,
@@ -589,12 +686,8 @@ def ingest_snapshot_sync(
     db.flush()
 
     node_map: dict[str, PackageNode] = {}
+    nodes_to_add: list[PackageNode] = []
     for pkg_name, pkg in resolution.packages.items():
-        pypi_meta = (
-            fetch_pypi_package_info(pkg_name)
-            if (allow_network and pkg.is_direct)
-            else {}
-        )
         node = PackageNode(
             snapshot_id=snapshot.id,
             name=pkg_name,
@@ -603,13 +696,15 @@ def ingest_snapshot_sync(
             resolved_version=pkg.version,
             is_direct=pkg.is_direct,
             depth=graph_data.depths.get(pkg_name, 1 if pkg.is_direct else 2),
-            pypi_metadata=pypi_meta,
+            pypi_metadata=pypi_meta_map.get(pkg_name, {}),
             source=pkg.source,
         )
-        db.add(node)
+        nodes_to_add.append(node)
         node_map[pkg_name] = node
+    db.add_all(nodes_to_add)
     db.flush()
 
+    edges_to_add: list[DependencyEdge] = []
     for parent_name, child_name, expr in resolution.edges:
         child_node = node_map.get(child_name)
         if child_node is None:
@@ -617,7 +712,7 @@ def ingest_snapshot_sync(
         parent_node = node_map.get(parent_name) if parent_name else None
         edge = (parent_name, child_name, expr)
         metadata = resolution.edge_metadata.get(edge, {})
-        db.add(
+        edges_to_add.append(
             DependencyEdge(
                 snapshot_id=snapshot.id,
                 parent_node_id=parent_node.id if parent_node else None,
@@ -628,27 +723,38 @@ def ingest_snapshot_sync(
                 environment_marker=metadata.get("environment_marker"),
             )
         )
+    if edges_to_add:
+        db.add_all(edges_to_add)
 
     # AST usage scan
+    t0 = time.monotonic()
     known_pkgs = set(node_map.keys()) | {canonicalize_name(r.name) for r in parsed.requirements}
     usages = scan_repository_usages(workdir, known_packages=known_pkgs or None)
-    for u in usages:
-        db.add(
-            ApiUsage(
-                snapshot_id=snapshot.id,
-                package_name=u.package_name,
-                file_path=u.file_path,
-                line_number=u.line_number,
-                col_offset=u.col_offset,
-                symbol_path=u.symbol_path,
-                usage_kind=u.usage_kind,
-                snippet=u.snippet,
-            )
+    ast_scan_ms = int((time.monotonic() - t0) * 1000)
+    if usages:
+        db.add_all(
+            [
+                ApiUsage(
+                    snapshot_id=snapshot.id,
+                    package_name=u.package_name,
+                    file_path=u.file_path,
+                    line_number=u.line_number,
+                    col_offset=u.col_offset,
+                    symbol_path=u.symbol_path,
+                    usage_kind=u.usage_kind,
+                    snippet=u.snippet,
+                )
+                for u in usages
+            ]
         )
+
+    if progress_callback:
+        progress_callback("checking_vulnerabilities", 90)
 
     # OSV batch query for resolved packages
     vuln_count = 0
     osv_status = "not_requested"
+    t0 = time.monotonic()
     if allow_network:
         osv_status = "checking"
         versioned = [
@@ -657,11 +763,12 @@ def ingest_snapshot_sync(
             if node.resolved_version
         ]
         osv_hits = query_osv_batch(versioned)
+        vulns_to_add: list[VulnerabilityRecord] = []
         for pkg_name, vulns in osv_hits.items():
             node = node_map.get(pkg_name)
             for v in vulns:
                 vuln_count += 1
-                db.add(
+                vulns_to_add.append(
                     VulnerabilityRecord(
                         package_node_id=node.id if node else None,
                         package_name=pkg_name,
@@ -674,7 +781,43 @@ def ingest_snapshot_sync(
                         summary=v["summary"],
                     )
                 )
+        if vulns_to_add:
+            db.add_all(vulns_to_add)
         osv_status = osv_client_module.last_query_status
+    osv_scan_ms = int((time.monotonic() - t0) * 1000)
+
+    if progress_callback:
+        progress_callback("saving_analysis_results", 96)
+
+    db_persist_ms = int((time.monotonic() - t_persist_start) * 1000) - ast_scan_ms - osv_scan_ms
+    total_ms = int((time.monotonic() - t_total_start) * 1000)
+    timing_ms = {
+        "checkout_ms": checkout_ms,
+        "manifest_parse_ms": manifest_parse_ms,
+        "resolution_ms": resolution_ms,
+        "graph_build_ms": graph_build_ms,
+        "pypi_enrich_ms": pypi_enrich_ms,
+        "ast_scan_ms": ast_scan_ms,
+        "osv_scan_ms": osv_scan_ms,
+        "db_persist_ms": max(0, db_persist_ms),
+        "total_ms": total_ms,
+    }
+    logger.info(
+        "Ingest timings repo=%s sha=%s total_ms=%s checkout_ms=%s parse_ms=%s resolve_ms=%s "
+        "pypi_ms=%s ast_ms=%s osv_ms=%s persist_ms=%s nodes=%s vulns=%s",
+        repo.id,
+        resolved_sha[:10],
+        total_ms,
+        checkout_ms,
+        manifest_parse_ms,
+        resolution_ms,
+        pypi_enrich_ms,
+        ast_scan_ms,
+        osv_scan_ms,
+        max(0, db_persist_ms),
+        len(node_map),
+        vuln_count,
+    )
 
     snapshot.stats = {
         "node_count": len(node_map),
@@ -687,10 +830,16 @@ def ingest_snapshot_sync(
         "unresolved_count": len(resolution.unresolved_packages),
         "resolution_conflicts": resolution.conflicts,
         "resolution_failures": resolution.failure_reasons,
+        "manifest_warnings": parsed.warnings,
         "unresolved_packages": resolution.unresolved_packages,
         "unsupported_manifests": parsed.unsupported_manifests,
         "resolution_environment": resolution.environment,
+        "requires_python": parsed.requires_python,
+        "dependency_groups": resolution.dependency_groups,
+        "optional_dependency_count": len(resolution.optional_requirements),
+        "group_node_count": len(group_graph.get("nodes", [])),
         "vulnerability_data_status": osv_status,
+        "timing_ms": timing_ms,
     }
     db.commit()
     db.refresh(snapshot)

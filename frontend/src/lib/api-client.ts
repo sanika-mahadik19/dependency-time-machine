@@ -135,6 +135,20 @@ export const dtmApi = {
       body: JSON.stringify(payload),
     }),
   listGeneratedReportsHistory: () => apiFetch<GeneratedReportRecord[]>("/reports/history"),
+  downloadGeneratedReport: async (
+    reportId: string,
+    format: "pdf" | "markdown" | "json"
+  ): Promise<Blob> => {
+    const resp = await fetch(`${API_BASE}/reports/${reportId}/download?format=${format}`, {
+      credentials: "include",
+      cache: "no-store",
+    });
+    if (!resp.ok) {
+      const errText = await resp.text();
+      throw new ApiError(resp.status, parseApiErrorDetail(errText, resp.status));
+    }
+    return resp.blob();
+  },
   listPortfolioApprovals: (statusFilter?: string) =>
     apiFetch<PortfolioApprovalsResponse>(
       `/approvals${statusFilter ? `?status=${encodeURIComponent(statusFilter)}` : ""}`
@@ -252,21 +266,12 @@ export const dtmApi = {
     apiFetch<RecommendationDTO[]>(`/scenarios/${scenarioId}/recommendations`),
   getScenarioReport: (scenarioId: string) =>
     apiFetch<{ markdown: string; payload_hash: string }>(`/scenarios/${scenarioId}/report`),
-  investigateScenario: (scenarioId: string) =>
-    apiFetch<{
-      root_cause_summary: string;
-      claims: Array<{ statement: string; cited_evidence_ids: string[]; confidence_note: string }>;
-      suggested_next_steps: string[];
-      limitations_and_uncertainty: string;
-      fallback: boolean;
-      provider?: string;
-      model?: string;
-    }>(`/scenarios/${scenarioId}/investigate`, { method: "POST" }),
   compareScenarios: (scenarioIds: string[]) =>
     apiFetch<{
       scenarios: Array<{
         scenario: ScenarioDetail;
         test_runs: Array<{
+          id?: string;
           run_role: string;
           exit_code: number;
           passed_count: number;

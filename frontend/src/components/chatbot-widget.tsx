@@ -65,6 +65,12 @@ export function ChatbotWidget() {
   const [executedResultUrl, setExecutedResultUrl] = useState<Record<string, string>>({});
 
   const endRef = useRef<HTMLDivElement | null>(null);
+  const activeConvIdRef = useRef<string | null>(null);
+  const initialBootstrapDoneRef = useRef(false);
+
+  useEffect(() => {
+    activeConvIdRef.current = activeConvId;
+  }, [activeConvId]);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -78,17 +84,20 @@ export function ChatbotWidget() {
       ]);
       setRepos(repoRes.items);
       setConversations(convList);
-      if (convList[0] && !activeConvId) {
-        const detail = await dtmApi.getChatConversation(convList[0].id);
-        setActiveConvId(detail.id);
-        setMessages(detail.messages);
-        setBeginnerMode(detail.beginner_mode);
-        setSelectedRepoId(detail.repository_id || "");
+      if (!initialBootstrapDoneRef.current) {
+        initialBootstrapDoneRef.current = true;
+        if (convList[0] && !activeConvIdRef.current) {
+          const detail = await dtmApi.getChatConversation(convList[0].id);
+          setActiveConvId(detail.id);
+          setMessages(detail.messages);
+          setBeginnerMode(detail.beginner_mode);
+          setSelectedRepoId(detail.repository_id || "");
+        }
       }
     } catch {
       // Quietly handle initial bootstrap when session changes
     }
-  }, [activeConvId]);
+  }, []);
 
   useEffect(() => {
     if (open) {
@@ -515,7 +524,7 @@ export function ChatbotWidget() {
                             const resultUrl = executedResultUrl[actionKey];
                             return (
                               <div
-                                key={idx}
+                                key={`${msg.id}-${act.action_type}-${idx}`}
                                 className="rounded-xl border border-indigo-500/40 bg-indigo-500/10 p-2.5 text-xs"
                               >
                                 <div className="font-semibold text-indigo-700 dark:text-indigo-300">
@@ -579,9 +588,13 @@ export function ChatbotWidget() {
                         <button
                           type="button"
                           onClick={async () => {
-                            await navigator.clipboard.writeText(msg.content);
-                            setCopiedId(msg.id);
-                            setTimeout(() => setCopiedId(null), 1500);
+                            try {
+                              await navigator.clipboard.writeText(msg.content);
+                              setCopiedId(msg.id);
+                              setTimeout(() => setCopiedId(null), 1500);
+                            } catch {
+                              showToast("Clipboard unavailable", "error", "Copy text manually from the response.");
+                            }
                           }}
                           aria-label="Copy response"
                           className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white"

@@ -260,12 +260,15 @@ def get_dashboard_summary(
     snap_by_id = {s.id: s for s in latest_snaps}
 
     scan_statuses = {str((s.stats or {}).get("vulnerability_data_status", "unknown")) for s in latest_snaps}
+    any_incomplete_resolution = any(
+        (s.stats or {}).get("resolution_success") is False for s in latest_snaps
+    )
     if not latest_snaps:
         osv_scan_status = "not_requested"
-    elif "unavailable" in scan_statuses:
+    elif scan_statuses & {"unavailable", "partial", "checking"}:
         osv_scan_status = "incomplete"
     elif "available" in scan_statuses:
-        osv_scan_status = "complete"
+        osv_scan_status = "incomplete" if any_incomplete_resolution else "complete"
     else:
         osv_scan_status = "not_requested"
 
@@ -378,10 +381,21 @@ def get_dashboard_summary(
         if (sc.status.value if hasattr(sc.status, "value") else str(sc.status))
         in {"pending", "resolving", "simulating"}
     )
+    completed_scenarios = sum(
+        1
+        for sc in scenarios
+        if (sc.status.value if hasattr(sc.status, "value") else str(sc.status)) == "completed"
+    )
     successful_scenarios = sum(
         1
         for sc in scenarios
         if (sc.status.value if hasattr(sc.status, "value") else str(sc.status)) == "completed"
+        and (
+            sc.observed_risk_level.value
+            if hasattr(sc.observed_risk_level, "value")
+            else str(sc.observed_risk_level or "")
+        )
+        == "low"
     )
     scenario_ids = [sc.id for sc in scenarios]
     approved_or_rejected_ids = (
@@ -488,6 +502,7 @@ def get_dashboard_summary(
         "critical_high_vulnerabilities": crit_high_count,
         "outdated_dependencies": outdated_count,
         "pending_simulations": pending_simulations,
+        "completed_scenarios": completed_scenarios,
         "successful_scenarios": successful_scenarios,
         "pending_approvals": pending_approvals,
         "vulnerability_count": len(vulns),

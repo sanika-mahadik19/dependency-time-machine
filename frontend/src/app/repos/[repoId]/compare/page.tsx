@@ -52,6 +52,7 @@ export default function VersionComparePage() {
     if (!snapshotId || !selectedPkg) return;
     let active = true;
     setLoadingComparison(true);
+    setComparison(null);
     setError(null);
     void dtmApi
       .comparePackageVersions(snapshotId, selectedPkg, targetVersion || undefined)
@@ -115,11 +116,11 @@ export default function VersionComparePage() {
           <Link href={`/repos/${repoId}`} className="text-xs text-sky-400 hover:underline">
             ← Back to Repository
           </Link>
-          <h1 className="mt-1 text-2xl font-bold text-white">Package Version Comparison</h1>
+          <h1 className="mt-1 text-2xl font-bold text-slate-900 dark:text-white">Package Version Comparison</h1>
         </div>
         <div className="flex flex-wrap items-center gap-3">
           <select
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
             value={selectedPkg}
             disabled={loadingNodes}
             onChange={(e) => {
@@ -134,7 +135,7 @@ export default function VersionComparePage() {
             ))}
           </select>
           <input
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white placeholder:text-slate-500"
             placeholder="Target version (e.g. 2.8.2)"
             value={targetVersion}
             onChange={(e) => setTargetVersion(e.target.value)}
@@ -178,7 +179,7 @@ export default function VersionComparePage() {
               <div className="text-xs text-slate-400">Current → Candidate</div>
               <div className="mt-1 text-lg font-semibold text-white">
                 {comparison.current_version || "unresolved"} →{" "}
-                {targetVersion || comparison.latest_version || "?"}
+                {comparison.compared_version || "unavailable"}
               </div>
             </div>
             <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
@@ -229,12 +230,19 @@ export default function VersionComparePage() {
               <h2 className="font-semibold text-white">Candidate API Compatibility Matches</h2>
               <EvidenceBadge type="static" />
             </div>
-            {comparison.api_changes.length === 0 ? (
+            {comparison.compatibility_status !== "compared" ? (
+              <p className="text-sm text-amber-300">
+                No candidate version is available, so static API compatibility has not been evaluated.
+              </p>
+            ) : comparison.api_changes.length === 0 ? (
               <p className="text-sm text-slate-400">No curated API breakages matched for this transition.</p>
             ) : (
               <ul className="space-y-2 text-sm">
                 {comparison.api_changes.map((c, idx) => (
-                  <li key={idx} className="rounded-lg border border-slate-800 bg-slate-950 p-3">
+                  <li
+                    key={`${c.symbol_path}-${c.file_path}-${c.line_number}-${idx}`}
+                    className="rounded-lg border border-slate-800 bg-slate-950 p-3"
+                  >
                     <div className="font-mono text-amber-300">
                       {c.symbol_path} ({c.change_type}) — {c.file_path}:{c.line_number}
                     </div>

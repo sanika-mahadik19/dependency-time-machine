@@ -19,6 +19,17 @@ import type {
   TestRunSummary,
 } from "@/lib/types";
 
+const SCENARIO_STAGE_LABELS: Record<string, string> = {
+  queued: "Queued",
+  selecting_upgrade_candidates: "Selecting upgrade candidates",
+  running_baseline_sandbox_tests: "Running baseline sandbox tests",
+  running_upgraded_sandbox_tests: "Running upgraded sandbox tests",
+  evaluating_results_and_risk: "Evaluating test diff & observed risk",
+  generating_investigation_summary: "Generating failure investigation summary",
+  saving_scenario: "Saving scenario results",
+  completed: "Completed",
+};
+
 export default function ScenarioWorkbenchPage() {
   const { repoId, scenarioId } = useParams<{ repoId: string; scenarioId: string }>();
   const [scenario, setScenario] = useState<ScenarioDetail | null>(null);
@@ -41,8 +52,6 @@ export default function ScenarioWorkbenchPage() {
   const [error, setError] = useState<string | null>(null);
   const [simJob, setSimJob] = useState<JobStatusResponse | null>(null);
   const [simRunning, setSimRunning] = useState(false);
-  const [investigating, setInvestigating] = useState(false);
-  const [aiNote, setAiNote] = useState<string | null>(null);
 
   const [showApproval, setShowApproval] = useState(false);
   const [approvalMode, setApprovalMode] = useState<"approve" | "reject">("approve");
@@ -84,13 +93,16 @@ export default function ScenarioWorkbenchPage() {
     void loadAll();
   }, [loadAll]);
 
+  const simJobId = simJob?.id;
+  const simJobStatus = simJob?.status;
+
   useEffect(() => {
-    if (!simJob || simJob.status === "completed" || simJob.status === "failed") {
+    if (!simJobId || simJobStatus === "completed" || simJobStatus === "failed") {
       return;
     }
     const poll = setInterval(async () => {
       try {
-        const job = await dtmApi.getJob(simJob.id);
+        const job = await dtmApi.getJob(simJobId);
         setSimJob(job);
         if (job.status === "completed" || job.status === "failed") {
           setSimRunning(false);
@@ -106,7 +118,18 @@ export default function ScenarioWorkbenchPage() {
       }
     }, 2000);
     return () => clearInterval(poll);
-  }, [simJob, loadAll]);
+  }, [simJobId, simJobStatus, loadAll]);
+
+  useEffect(() => {
+    if (!showApproval) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !submittingDecision) {
+        setShowApproval(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [showApproval, submittingDecision]);
 
   const handleRunSimulation = async () => {
     setError(null);
@@ -126,25 +149,6 @@ export default function ScenarioWorkbenchPage() {
     } catch (cause) {
       setSimRunning(false);
       setError(cause instanceof Error ? cause.message : "Failed to start simulation.");
-    }
-  };
-
-  const handleInvestigate = async () => {
-    setError(null);
-    setAiNote(null);
-    setInvestigating(true);
-    try {
-      const res = await dtmApi.investigateScenario(scenarioId);
-      setAiNote(
-        res.fallback
-          ? "AI provider not configured or unavailable — deterministic evidence summary generated."
-          : `AI investigation generated via ${res.provider || "provider"} (${res.model || "default"}).`
-      );
-      await loadAll();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Failed to run AI investigation.");
-    } finally {
-      setInvestigating(false);
     }
   };
 
@@ -189,9 +193,13 @@ export default function ScenarioWorkbenchPage() {
 
   const handleCopyMarkdown = async () => {
     if (!report) return;
-    await navigator.clipboard.writeText(report.markdown);
-    setCopiedReport(true);
-    setTimeout(() => setCopiedReport(false), 2000);
+    try {
+      await navigator.clipboard.writeText(report.markdown);
+      setCopiedReport(true);
+      setTimeout(() => setCopiedReport(false), 2000);
+    } catch {
+      setError("Unable to copy markdown to clipboard in this browser.");
+    }
   };
 
   if (loading) {
@@ -209,6 +217,25 @@ export default function ScenarioWorkbenchPage() {
   const visibleFindings =
     filterType === "all" ? findings : findings.filter((f) => f.evidence_type === filterType);
 
+  const targetEntries = Object.entries(scenario.target_packages || {});
+  const formattedTargets = targetEntries.map(([k, v]) => `${k}${v}`).join(", ") || "—";
+  const baseRun = testDiff?.baseline ?? null;
+  const upgRun = testDiff?.upgraded ?? null;
+  const newlyFailingCount = testDiff?.newly_failing?.length ?? 0;
+  const finalOutcome = (() => {
+    if (!baseRun || !upgRun) return "Simulation Pending";
+    if (upgRun.total_tests === 0 || upgRun.error_count > 0 || baseRun.error_count > 0) {
+      return "Verification Incomplete (Setup / Collection Errors)";
+    }
+    if (newlyFailingCount > 0 || upgRun.failed_count > baseRun.failed_count) {
+      return `Regression Detected (${newlyFailingCount} new failure${newlyFailingCount === 1 ? "" : "s"})`;
+    }
+    if (upgRun.exit_code === 0 && upgRun.passed_count > 0) {
+      return "Passed Sandbox Verification";
+    }
+    return "Completed With Pre-existing Failures";
+  })();
+
   return (
     <div className="space-y-8">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -216,9 +243,10 @@ export default function ScenarioWorkbenchPage() {
           <Link href={`/repos/${repoId}`} className="text-xs text-sky-400 hover:underline">
             ← Back to Repository
           </Link>
-          <h1 className="mt-1 text-2xl font-bold text-white">{scenario.name}</h1>
-          <p className="text-sm text-slate-400">
-            Status: {scenario.status} • Targets: {JSON.stringify(scenario.target_packages)}
+          <h1 className="mt-1 text-2xl font-bold text-slate-900 dark:text-white">{scenario.name}</h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400">
+            Target: <span className="font-mono text-sky-500 dark:text-sky-300">{formattedTargets}</span> •{" "}
+            <span className="uppercase">{scenario.status}</span>
           </p>
         </div>
         <div className="flex flex-wrap gap-3">
@@ -230,18 +258,11 @@ export default function ScenarioWorkbenchPage() {
             {simRunning ? "Running Sandbox..." : "Run Sandbox Simulation"}
           </button>
           <button
-            onClick={handleInvestigate}
-            disabled={investigating}
-            className="rounded-lg border border-violet-500/40 bg-violet-500/10 px-4 py-2 text-sm text-violet-200 hover:bg-violet-500/20 disabled:opacity-50"
-          >
-            {investigating ? "Investigating..." : "Generate AI Analysis"}
-          </button>
-          <button
             onClick={() => {
               setApprovalMode("approve");
               setShowApproval(true);
             }}
-            className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-4 py-2 text-sm text-emerald-200 hover:bg-emerald-500/20"
+            className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-4 py-2 text-sm font-medium text-emerald-700 hover:bg-emerald-500/25 dark:text-emerald-200"
           >
             Approve PR Report Action
           </button>
@@ -250,7 +271,7 @@ export default function ScenarioWorkbenchPage() {
               setApprovalMode("reject");
               setShowApproval(true);
             }}
-            className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-sm text-rose-200 hover:bg-rose-500/20"
+            className="rounded-lg border border-rose-500/40 bg-rose-500/15 px-4 py-2 text-sm font-medium text-rose-700 hover:bg-rose-500/25 dark:text-rose-200"
           >
             Reject Upgrade
           </button>
@@ -267,9 +288,18 @@ export default function ScenarioWorkbenchPage() {
         <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-4 text-sm text-sky-200">
           <div className="flex items-center justify-between">
             <span>
-              Simulation Job ({simJob.status}) — {simJob.current_step || "queued"}
+              Simulation Job ({simJob.status}) —{" "}
+              {SCENARIO_STAGE_LABELS[simJob.current_step || "queued"] ||
+                simJob.current_step ||
+                "queued"}
             </span>
-            <span>{simJob.progress_pct}%</span>
+            <span className="font-mono">{simJob.progress_pct}%</span>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
+            <div
+              className="h-full bg-sky-500 transition-all"
+              style={{ width: `${simJob.progress_pct}%` }}
+            />
           </div>
           {simJob.error_message && (
             <p className="mt-2 text-xs text-rose-300">{simJob.error_message}</p>
@@ -283,11 +313,53 @@ export default function ScenarioWorkbenchPage() {
         </div>
       )}
 
-      {aiNote && (
-        <div className="rounded-xl border border-violet-500/40 bg-violet-500/15 p-3 text-sm text-violet-200">
-          {aiNote}
+      {/* Concise Outcome Summary */}
+      <section className="grid grid-cols-2 gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-xs sm:grid-cols-3 lg:grid-cols-5">
+        <div>
+          <div className="text-slate-400">Package &amp; Target</div>
+          <div className="mt-1 font-mono font-semibold text-sky-300">{formattedTargets}</div>
         </div>
-      )}
+        <div>
+          <div className="text-slate-400">Install / Resolution</div>
+          <div className="mt-1 font-semibold text-white">
+            {scenarioDiff
+              ? scenarioDiff.dry_run_success
+                ? "Resolved cleanly"
+                : "Conflicts / Incomplete"
+              : "Checking..."}
+          </div>
+        </div>
+        <div>
+          <div className="text-slate-400">Baseline Tests</div>
+          <div className="mt-1 font-semibold text-slate-200">
+            {baseRun
+              ? `${baseRun.passed_count} pass / ${baseRun.failed_count} fail / ${baseRun.error_count} err`
+              : "Not run"}
+          </div>
+        </div>
+        <div>
+          <div className="text-slate-400">Upgraded Tests</div>
+          <div className="mt-1 font-semibold text-slate-200">
+            {upgRun
+              ? `${upgRun.passed_count} pass / ${upgRun.failed_count} fail / ${upgRun.error_count} err`
+              : "Not run"}
+          </div>
+        </div>
+        <div>
+          <div className="text-slate-400">Final Outcome</div>
+          <div
+            className={`mt-1 font-semibold ${
+              finalOutcome === "Passed Sandbox Verification"
+                ? "text-emerald-400"
+                : finalOutcome.startsWith("Regression")
+                  ? "text-rose-400"
+                  : "text-amber-300"
+            }`}
+          >
+            {finalOutcome}
+          </div>
+        </div>
+      </section>
 
       <div className="grid gap-4 md:grid-cols-2">
         <RiskBadge
@@ -305,11 +377,12 @@ export default function ScenarioWorkbenchPage() {
       </div>
 
       {scenarioDiff && (
-        <section className="space-y-4 rounded-xl border border-slate-800 bg-slate-900/50 p-5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-base font-semibold text-white">
-              Proposed Upgrade Resolution &amp; Expected Dependency Tree Changes
-            </h2>
+        <details className="rounded-xl border border-slate-800 bg-slate-900/50 p-5">
+          <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-base font-semibold text-white">
+            <span>
+              Expected Dependency Changes (+{scenarioDiff.added.length} added, {scenarioDiff.upgraded.length}{" "}
+              upgraded, -{scenarioDiff.removed.length} removed)
+            </span>
             <span
               className={`rounded px-2 py-0.5 text-xs font-semibold ${
                 scenarioDiff.dry_run_success
@@ -319,77 +392,81 @@ export default function ScenarioWorkbenchPage() {
             >
               {scenarioDiff.dry_run_success ? "Dry-Run Resolved Cleanly" : "Conflicts / Incomplete"}
             </span>
-          </div>
+          </summary>
 
-          {scenarioDiff.package_transitions.length > 0 && (
-            <div className="grid gap-3 md:grid-cols-2">
-              {scenarioDiff.package_transitions.map((pt) => (
-                <div
-                  key={pt.package}
-                  className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs"
-                >
-                  <div className="font-mono font-semibold text-sky-300">{pt.package}</div>
-                  <div className="mt-1 text-slate-300">
-                    Current: <code>{pt.current_version || "unpinned"}</code> → Proposed:{" "}
-                    <code>{pt.proposed_version || pt.target_specifier}</code>
+          <div className="mt-4 space-y-4">
+            {scenarioDiff.package_transitions.length > 0 && (
+              <div className="grid gap-3 md:grid-cols-2">
+                {scenarioDiff.package_transitions.map((pt) => (
+                  <div
+                    key={pt.package}
+                    className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-xs"
+                  >
+                    <div className="font-mono font-semibold text-sky-300">{pt.package}</div>
+                    <div className="mt-1 text-slate-300">
+                      Current: <code>{pt.current_version || "unpinned"}</code> → Proposed:{" "}
+                      <code>{pt.proposed_version || pt.target_specifier}</code>
+                    </div>
+                    <div className="mt-1 text-slate-400">
+                      Latest PyPI: <code>{pt.latest_pypi_version || "—"}</code>
+                      {pt.is_outdated_in_base ? " • Base snapshot is outdated" : ""}
+                    </div>
                   </div>
-                  <div className="mt-1 text-slate-400">
-                    Latest PyPI: <code>{pt.latest_pypi_version || "—"}</code>
-                    {pt.is_outdated_in_base ? " • Base snapshot is outdated" : ""}
-                  </div>
+                ))}
+              </div>
+            )}
+
+            {scenarioDiff.conflicts.length > 0 && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                <strong>Compatibility / Resolver Conflicts:</strong>{" "}
+                {scenarioDiff.conflicts.join("; ")}
+              </div>
+            )}
+
+            {scenarioDiff.proposed_vulnerabilities.length > 0 && (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
+                <strong>Vulnerabilities in Proposed Version(s):</strong>{" "}
+                {scenarioDiff.proposed_vulnerabilities
+                  .map((pv) => `${pv.package_name} (${pv.advisory_id}, ${pv.severity})`)
+                  .join("; ")}
+              </div>
+            )}
+
+            <div className="grid gap-3 sm:grid-cols-4 text-xs">
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <div className="text-emerald-400 font-semibold">Added ({scenarioDiff.added.length})</div>
+                <div className="mt-1 font-mono text-slate-300">
+                  {scenarioDiff.added.slice(0, 5).map((i) => `${i.name}@${i.new_version}`).join(", ") || "None"}
                 </div>
-              ))}
-            </div>
-          )}
-
-          {scenarioDiff.conflicts.length > 0 && (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-              <strong>Compatibility / Resolver Conflicts:</strong>{" "}
-              {scenarioDiff.conflicts.join("; ")}
-            </div>
-          )}
-
-          {scenarioDiff.proposed_vulnerabilities.length > 0 && (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-200">
-              <strong>Vulnerabilities in Proposed Version(s):</strong>{" "}
-              {scenarioDiff.proposed_vulnerabilities
-                .map((pv) => `${pv.package_name} (${pv.advisory_id}, ${pv.severity})`)
-                .join("; ")}
-            </div>
-          )}
-
-          <div className="grid gap-3 sm:grid-cols-4 text-xs">
-            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-              <div className="text-emerald-400 font-semibold">Added ({scenarioDiff.added.length})</div>
-              <div className="mt-1 font-mono text-slate-300">
-                {scenarioDiff.added.slice(0, 5).map((i) => `${i.name}@${i.new_version}`).join(", ") || "None"}
               </div>
-            </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-              <div className="text-amber-400 font-semibold">Upgraded ({scenarioDiff.upgraded.length})</div>
-              <div className="mt-1 font-mono text-slate-300">
-                {scenarioDiff.upgraded.slice(0, 5).map((i) => `${i.name} ${i.old_version}→${i.new_version}`).join(", ") || "None"}
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <div className="text-amber-400 font-semibold">Upgraded ({scenarioDiff.upgraded.length})</div>
+                <div className="mt-1 font-mono text-slate-300">
+                  {scenarioDiff.upgraded.slice(0, 5).map((i) => `${i.name} ${i.old_version}→${i.new_version}`).join(", ") || "None"}
+                </div>
               </div>
-            </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-              <div className="text-rose-400 font-semibold">Removed ({scenarioDiff.removed.length})</div>
-              <div className="mt-1 font-mono text-slate-300">
-                {scenarioDiff.removed.slice(0, 5).map((i) => i.name).join(", ") || "None"}
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <div className="text-rose-400 font-semibold">Removed ({scenarioDiff.removed.length})</div>
+                <div className="mt-1 font-mono text-slate-300">
+                  {scenarioDiff.removed.slice(0, 5).map((i) => i.name).join(", ") || "None"}
+                </div>
               </div>
-            </div>
-            <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
-              <div className="text-slate-400 font-semibold">Downgraded ({scenarioDiff.downgraded.length})</div>
-              <div className="mt-1 font-mono text-slate-300">
-                {scenarioDiff.downgraded.slice(0, 5).map((i) => i.name).join(", ") || "None"}
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60 p-3">
+                <div className="text-slate-400 font-semibold">Downgraded ({scenarioDiff.downgraded.length})</div>
+                <div className="mt-1 font-mono text-slate-300">
+                  {scenarioDiff.downgraded.slice(0, 5).map((i) => i.name).join(", ") || "None"}
+                </div>
               </div>
             </div>
           </div>
-        </section>
+        </details>
       )}
 
       {scenario.static_risk_reasons.length > 0 && (
-        <section className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
-          <h2 className="text-sm font-semibold text-white">Pre-Upgrade Risk Rule Breakdown</h2>
+        <details className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+          <summary className="cursor-pointer text-sm font-semibold text-white">
+            Pre-Upgrade Risk Rule Breakdown ({scenario.static_risk_reasons.length} rules)
+          </summary>
           <ul className="mt-2 space-y-1.5 text-xs text-slate-300">
             {scenario.static_risk_reasons.map((r, i) => (
               <li key={`${r.rule_id}-${i}`}>
@@ -398,7 +475,7 @@ export default function ScenarioWorkbenchPage() {
               </li>
             ))}
           </ul>
-        </section>
+        </details>
       )}
 
       {testDiff && testDiff.unexecuted_tests.length > 0 && (
@@ -411,10 +488,58 @@ export default function ScenarioWorkbenchPage() {
       {testDiff && (testDiff.baseline || testDiff.upgraded) && (
         <section className="space-y-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-lg font-semibold text-white">Baseline vs. Upgraded Test Diff</h2>
+            <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Baseline vs. Upgraded Test Diff</h2>
             <EvidenceBadge type="observed" />
           </div>
-          <div className="grid gap-4 md:grid-cols-2">
+          {/* Concise Outcome Summary */}
+      <section className="grid grid-cols-2 gap-3 rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-xs sm:grid-cols-3 lg:grid-cols-5">
+        <div>
+          <div className="text-slate-400">Package &amp; Target</div>
+          <div className="mt-1 font-mono font-semibold text-sky-300">{formattedTargets}</div>
+        </div>
+        <div>
+          <div className="text-slate-400">Install / Resolution</div>
+          <div className="mt-1 font-semibold text-white">
+            {scenarioDiff
+              ? scenarioDiff.dry_run_success
+                ? "Resolved cleanly"
+                : "Conflicts / Incomplete"
+              : "Checking..."}
+          </div>
+        </div>
+        <div>
+          <div className="text-slate-400">Baseline Tests</div>
+          <div className="mt-1 font-semibold text-slate-200">
+            {baseRun
+              ? `${baseRun.passed_count} pass / ${baseRun.failed_count} fail / ${baseRun.error_count} err`
+              : "Not run"}
+          </div>
+        </div>
+        <div>
+          <div className="text-slate-400">Upgraded Tests</div>
+          <div className="mt-1 font-semibold text-slate-200">
+            {upgRun
+              ? `${upgRun.passed_count} pass / ${upgRun.failed_count} fail / ${upgRun.error_count} err`
+              : "Not run"}
+          </div>
+        </div>
+        <div>
+          <div className="text-slate-400">Final Outcome</div>
+          <div
+            className={`mt-1 font-semibold ${
+              finalOutcome === "Passed Sandbox Verification"
+                ? "text-emerald-400"
+                : finalOutcome.startsWith("Regression")
+                  ? "text-rose-400"
+                  : "text-amber-300"
+            }`}
+          >
+            {finalOutcome}
+          </div>
+        </div>
+      </section>
+
+      <div className="grid gap-4 md:grid-cols-2">
             {[testDiff.baseline, testDiff.upgraded].map((run) =>
               run ? (
                 <div key={run.id} className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-xs">
@@ -451,9 +576,9 @@ export default function ScenarioWorkbenchPage() {
               <h3 className="text-sm font-semibold text-rose-300">
                 Newly Failing Tests ({testDiff.newly_failing.length})
               </h3>
-              {testDiff.newly_failing.map((t) => (
+              {testDiff.newly_failing.map((t, idx) => (
                 <details
-                  key={t.nodeid}
+                  key={`${t.nodeid}-${idx}`}
                   open
                   className="rounded-xl border border-rose-500/30 bg-rose-950/20 p-4 text-xs"
                 >
@@ -481,7 +606,7 @@ export default function ScenarioWorkbenchPage() {
 
       <section className="space-y-3">
         <div className="flex items-center justify-between">
-          <h2 className="text-lg font-semibold text-white">Findings & Evidence</h2>
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Findings & Evidence</h2>
           <div className="flex gap-2 text-xs">
             {(["all", "observed", "static", "inferred"] as const).map((t) => (
               <button
@@ -525,7 +650,7 @@ export default function ScenarioWorkbenchPage() {
 
       {recommendations.length > 0 && (
         <section className="space-y-3">
-          <h2 className="text-lg font-semibold text-white">Recommendations</h2>
+          <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Recommendations</h2>
           <div className="space-y-3">
             {recommendations.map((rec) => (
               <div key={rec.id} className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 text-sm">
@@ -543,29 +668,40 @@ export default function ScenarioWorkbenchPage() {
       )}
 
       {report && (
-        <section className="space-y-3">
+        <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-900/50 p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-lg font-semibold text-white">Partitioned Upgrade Report</h2>
+            <div>
+              <h2 className="text-lg font-semibold text-slate-900 dark:text-white">Upgrade Report Summary</h2>
+              <p className="text-xs text-slate-400">
+                Outcome: <span className="font-semibold text-slate-200">{finalOutcome}</span> • Static:{" "}
+                {scenario.static_risk_level ?? "—"} • Observed: {scenario.observed_risk_level ?? "pending"}
+              </p>
+            </div>
             <div className="flex gap-2">
               <button
                 type="button"
                 onClick={handleCopyMarkdown}
-                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:border-slate-500"
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:border-slate-400 dark:border-slate-700 dark:text-slate-200 dark:hover:border-slate-500"
               >
                 {copiedReport ? "Copied!" : "Copy Markdown"}
               </button>
               <button
                 type="button"
                 onClick={handleDownloadMarkdown}
-                className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:border-slate-500"
+                className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-700 hover:border-slate-400 dark:border-slate-700 dark:text-slate-200 dark:hover:border-slate-500"
               >
                 Download .md
               </button>
             </div>
           </div>
-          <pre className="overflow-x-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs text-slate-200">
-            {report.markdown}
-          </pre>
+          <details className="text-xs">
+            <summary className="cursor-pointer font-medium text-sky-400 hover:underline">
+              View Full Partitioned Technical Report (Markdown)
+            </summary>
+            <pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap rounded-xl border border-slate-800 bg-slate-950 p-4 text-xs text-slate-200">
+              {report.markdown}
+            </pre>
+          </details>
         </section>
       )}
 
@@ -620,9 +756,9 @@ export default function ScenarioWorkbenchPage() {
                 ? "Confirm Explicit PR Action Approval"
                 : "Record Upgrade Rejection"}
             </h3>
-            <p className="text-xs text-amber-300">
-              Prototype limitation: Reviewer identity is currently supplied via the{" "}
-              <code>X-DTM-Reviewer</code> header allowlist and is not production-grade authentication.
+            <p className="text-xs text-sky-300">
+              Decision will be recorded under your authenticated reviewer session along with the{" "}
+              <code>SHA-256</code> report payload hash.
             </p>
             {approvalMode === "approve" && (
               <>
@@ -631,7 +767,7 @@ export default function ScenarioWorkbenchPage() {
                   <code className="break-all">{report.payload_hash}</code>
                 </p>
                 <input
-                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+                  className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500"
                   placeholder="Target PR ref (e.g. PR#42)"
                   value={targetRef}
                   onChange={(e) => setTargetRef(e.target.value)}
@@ -640,7 +776,7 @@ export default function ScenarioWorkbenchPage() {
               </>
             )}
             <textarea
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500"
               placeholder="Reviewer comment"
               value={reviewerComment}
               onChange={(e) => setReviewerComment(e.target.value)}
@@ -649,8 +785,9 @@ export default function ScenarioWorkbenchPage() {
             <div className="flex justify-end gap-3">
               <button
                 type="button"
+                disabled={submittingDecision}
                 onClick={() => setShowApproval(false)}
-                className="rounded-lg border border-slate-700 px-4 py-2 text-sm"
+                className="rounded-lg border border-slate-700 px-4 py-2 text-sm text-slate-200 disabled:opacity-50"
               >
                 Cancel
               </button>

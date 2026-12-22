@@ -155,6 +155,45 @@ def test_offline_clean_fixture_ingestion(test_client_and_db) -> None:
         )
 
 
+def test_graph_keeps_manifest_warnings_separate_from_resolution_failures(
+    test_client_and_db,
+) -> None:
+    client, TestingSession = test_client_and_db
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as archive:
+        archive.writestr("pyproject.toml", "[project\nname = 'invalid'\n")
+        archive.writestr("requirements.txt", "requests==2.31.0\n")
+
+    upload_resp = client.post(
+        "/api/v1/repositories/upload",
+        data={"name": "manifest-warning", "test_command": "pytest"},
+        files={"archive": ("manifest-warning.zip", buf.getvalue(), "application/zip")},
+    )
+    assert upload_resp.status_code == 202
+    repo_id = uuid.UUID(upload_resp.json()["repository"]["id"])
+
+    with TestingSession() as db:
+        repo = db.get(Repository, repo_id)
+        assert repo is not None
+        snapshot = ingest_snapshot_sync(db, repo, allow_network=False)
+        warning = snapshot.stats["manifest_warnings"][0]
+
+        assert snapshot.stats["resolution_success"] is False
+        assert warning.startswith("pyproject.toml: invalid TOML syntax")
+        assert all(
+            not failure.startswith("Manifest parser warning:")
+            for failure in snapshot.stats["resolution_failures"]
+        )
+
+    graph_response = client.get(f"/api/v1/snapshots/{snapshot.id}/graph")
+    assert graph_response.status_code == 200
+    graph = graph_response.json()
+    assert graph["graph_status"] == "partially_available"
+    assert "1 manifest warning." in graph["status_message"]
+    assert warning in graph["stats"]["manifest_warnings"]
+    assert any(node["name"] == "requests" for node in graph["nodes"])
+
+
 def test_repository_registration_reports_dispatch_failure(
     test_client_and_db,
     monkeypatch: pytest.MonkeyPatch,

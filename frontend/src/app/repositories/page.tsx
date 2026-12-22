@@ -10,6 +10,21 @@ import { CardSkeleton } from "@/components/skeleton";
 import { dtmApi } from "@/lib/api-client";
 import type { DashboardSummary, JobStatusResponse, RepositorySummary } from "@/lib/types";
 
+const STAGE_LABELS: Record<string, string> = {
+  queued: "Queued for worker",
+  cloning_repository: "Cloning / preparing repository (10%)",
+  discovering_manifests: "Discovering manifests (25%)",
+  parsing_dependencies: "Parsing dependencies (45%)",
+  resolving_dependencies: "Resolving direct & transitive dependencies (60%)",
+  building_dependency_graph: "Building dependency graph (75%)",
+  resolution_incomplete: "Partial resolution — building graph (75%)",
+  scanning_code_and_pypi: "Scanning Python AST & PyPI metadata (82%)",
+  checking_vulnerabilities: "Checking OSV security advisories (90%)",
+  saving_analysis_results: "Saving snapshot & graph results (96%)",
+  completed: "Completed",
+  dispatch_failed: "Worker dispatch failed",
+};
+
 export default function RepositoriesPage() {
   const { showToast } = useToast();
   const [repos, setRepos] = useState<RepositorySummary[]>([]);
@@ -54,13 +69,16 @@ export default function RepositoriesPage() {
     void loadRepos();
   }, [loadRepos]);
 
+  const activeJobId = activeJob?.id;
+  const activeJobStatus = activeJob?.status;
+
   useEffect(() => {
-    if (!activeJob || activeJob.status === "completed" || activeJob.status === "failed") {
+    if (!activeJobId || activeJobStatus === "completed" || activeJobStatus === "failed") {
       return;
     }
     const timer = setInterval(async () => {
       try {
-        const updated = await dtmApi.getJob(activeJob.id);
+        const updated = await dtmApi.getJob(activeJobId);
         setActiveJob(updated);
         if (updated.status === "completed") {
           showToast("Repository ingested", "success", "Snapshot, graph, AST, and OSV data ready.");
@@ -73,13 +91,17 @@ export default function RepositoriesPage() {
         setError(e instanceof Error ? e.message : "Failed to poll ingestion job");
         clearInterval(timer);
       }
-    }, 2000);
+    }, 1200);
     return () => clearInterval(timer);
-  }, [activeJob, loadRepos, showToast]);
+  }, [activeJobId, activeJobStatus, loadRepos, showToast]);
 
   const handleConnect = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (!zipFile && (!name.trim() || !sourceUri.trim())) {
+      setError("Repository name and source location are required.");
+      return;
+    }
     setSubmitting(true);
     try {
       if (zipFile) {
@@ -155,7 +177,8 @@ export default function RepositoriesPage() {
         >
           <div className="flex items-center justify-between">
             <span className="font-semibold">
-              Ingestion Job ({activeJob.status}) — {activeJob.current_step || "queued"}
+              Ingestion Job ({activeJob.status}) —{" "}
+              {STAGE_LABELS[activeJob.current_step || "queued"] || activeJob.current_step || "queued"}
             </span>
             <span className="font-mono">{activeJob.progress_pct}%</span>
           </div>

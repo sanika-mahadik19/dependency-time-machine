@@ -6,20 +6,30 @@ shift || true
 
 case "$MODE" in
   install)
-    if [[ ! -f /out/target-requirements.txt && ! -f /workspace/requirements.txt && ! -f /workspace/pyproject.toml ]]; then
+    if [[ ! -f /out/target-requirements.txt && ! -f /out/test-requirements.txt && ! -f /workspace/requirements.txt && ! -f /workspace/pyproject.toml && ! -f /workspace/setup.py && ! -f /workspace/setup.cfg ]]; then
       echo "No supported Python dependency manifest found in /workspace" >&2
       exit 64
     fi
     python -m venv /opt/target-venv
     /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary pytest pytest-cov coverage pipdeptree
-    if [[ -f /out/target-requirements.txt && -f /workspace/pyproject.toml && ! -f /workspace/requirements.txt ]]; then
-      /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary /workspace -r /out/target-requirements.txt > /out/install.stdout.log 2> /out/install.stderr.log
-    elif [[ -f /out/target-requirements.txt ]]; then
+    if [[ -f /out/target-requirements.txt ]]; then
       /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary -r /out/target-requirements.txt > /out/install.stdout.log 2> /out/install.stderr.log
     elif [[ -f /workspace/requirements.txt ]]; then
       /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary -r /workspace/requirements.txt > /out/install.stdout.log 2> /out/install.stderr.log
     elif [[ -f /workspace/pyproject.toml ]]; then
-      /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary /workspace > /out/install.stdout.log 2> /out/install.stderr.log
+      rm -rf /tmp/workspace-src
+      cp -a /workspace /tmp/workspace-src
+      /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary /tmp/workspace-src > /out/install.stdout.log 2> /out/install.stderr.log
+      rm -rf /tmp/workspace-src
+    fi
+    if [[ -f /out/test-requirements.txt ]]; then
+      /opt/target-venv/bin/pip install --no-cache-dir --prefer-binary -r /out/test-requirements.txt >> /out/install.stdout.log 2>> /out/install.stderr.log
+    fi
+    if [[ -f /out/install-local-pkg ]]; then
+      rm -rf /tmp/workspace-src
+      cp -a /workspace /tmp/workspace-src
+      /opt/target-venv/bin/pip install --no-cache-dir --no-deps --no-build-isolation /tmp/workspace-src >> /out/install.stdout.log 2>> /out/install.stderr.log || true
+      rm -rf /tmp/workspace-src
     fi
     /opt/target-venv/bin/pip freeze > /out/pip-freeze.txt
     /opt/target-venv/bin/pipdeptree --json-tree > /out/pipdeptree.json || true
@@ -43,11 +53,16 @@ case "$MODE" in
           ;;
       esac
     done
-    /opt/target-venv/bin/python -m pytest --collect-only -q \
-      -o addopts= -o cache_dir=/tmp/pytest_cache "${COLLECTION_ARGS[@]}" \
+    if [[ -d /workspace/src ]]; then
+      export PYTHONPATH="/workspace:/workspace/src"
+    else
+      export PYTHONPATH="/workspace"
+    fi
+    /opt/target-venv/bin/python -m pytest --collect-only -q --no-cov \
+      -o cache_dir=/tmp/pytest_cache "${COLLECTION_ARGS[@]}" \
       > /out/collected.txt 2>/dev/null || true
     set +e
-    PYTHONPATH=/workspace /opt/target-venv/bin/python -m pytest \
+    /opt/target-venv/bin/python -m pytest \
       --junitxml=/out/junit.xml \
       --cov=/workspace \
       --cov-report=json:/out/coverage.json \

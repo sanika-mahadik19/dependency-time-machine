@@ -4,6 +4,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from packaging.utils import canonicalize_name
+from packaging.version import InvalidVersion, Version
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
@@ -106,11 +107,15 @@ def list_portfolio_vulnerabilities(
     complete_scans = 0
     incomplete_scans = 0
     not_requested_scans = 0
+    incomplete_resolution_scans = 0
     for snap in latest_snaps:
-        v_status = str((snap.stats or {}).get("vulnerability_data_status", "not_requested"))
+        stats = snap.stats or {}
+        if stats.get("resolution_success") is False:
+            incomplete_resolution_scans += 1
+        v_status = str(stats.get("vulnerability_data_status", "not_requested"))
         if v_status == "available":
             complete_scans += 1
-        elif v_status in {"unavailable", "checking"}:
+        elif v_status in {"unavailable", "partial", "checking"}:
             incomplete_scans += 1
         else:
             not_requested_scans += 1
@@ -120,6 +125,7 @@ def list_portfolio_vulnerabilities(
         "complete_scans": complete_scans,
         "incomplete_or_failed_scans": incomplete_scans,
         "not_requested_scans": not_requested_scans,
+        "incomplete_resolution_scans": incomplete_resolution_scans,
     }
     if not latest_snaps:
         return {"items": [], "scan_summary": scan_summary}
@@ -398,12 +404,94 @@ def get_snapshot_graph(
             )
         )
 
+    stats = snap.stats or {}
+    lock_data = snap.lockfile_data or {}
+    raw_group_graph = lock_data.get("group_graph") if isinstance(lock_data, dict) else {}
+    group_nodes = list(raw_group_graph.get("nodes", [])) if isinstance(raw_group_graph, dict) else []
+    group_edges = list(raw_group_graph.get("edges", [])) if isinstance(raw_group_graph, dict) else []
+    if depth is not None and group_nodes:
+        group_nodes = [gn for gn in group_nodes if int(gn.get("depth", 1)) <= depth]
+    if package and group_nodes:
+        norm_pkg = canonicalize_name(package)
+        group_nodes = [gn for gn in group_nodes if norm_pkg in str(gn.get("name", ""))]
+    kept_grp_ids = {str(gn.get("id")) for gn in group_nodes}
+    group_edges = [
+        ge
+        for ge in group_edges
+        if str(ge.get("child_node_id")) in kept_grp_ids
+        and (ge.get("parent_node_id") is None or str(ge.get("parent_node_id")) in kept_grp_ids)
+    ]
+
+    unresolved_pkgs = list(stats.get("unresolved_packages") or [])
+    failure_reasons = list(stats.get("resolution_failures") or [])
+    unsupported_manifests = list(stats.get("unsupported_manifests") or [])
+    manifest_warnings = list(stats.get("manifest_warnings") or [])
+    res_ok = stats.get("resolution_success")
+    unresolved_details = [
+        {"package_name": str(pkg), "reason": failure_reasons[0] if failure_reasons else "Resolution incomplete"}
+        for pkg in unresolved_pkgs
+    ]
+
+    if node_dtos:
+        if res_ok is False:
+            graph_status = "partially_available"
+            incomplete_reasons = []
+            if unresolved_pkgs:
+                count = len(unresolved_pkgs)
+                incomplete_reasons.append(f"{count} unresolved package{'s' if count != 1 else ''}")
+            if manifest_warnings:
+                count = len(manifest_warnings)
+                incomplete_reasons.append(f"{count} manifest warning{'s' if count != 1 else ''}")
+            if unsupported_manifests:
+                count = len(unsupported_manifests)
+                incomplete_reasons.append(
+                    f"{count} unsupported manifest entr{'ies' if count != 1 else 'y'}"
+                )
+            reason_summary = ", ".join(incomplete_reasons) or "dependency resolution incomplete"
+            status_message = (
+                f"Graph partially available — {len(node_dtos)} dependencies resolved; "
+                f"{reason_summary}."
+            )
+        else:
+            graph_status = "available"
+            status_message = (
+                f"Graph available — {len(node_dtos)} resolved dependencies"
+                + (f" (+ {len(group_nodes)} optional/dev dependencies)." if group_nodes else ".")
+            )
+    elif group_nodes:
+        graph_status = "dev_groups_only"
+        status_message = (
+            f"No mandatory runtime dependencies declared; {len(group_nodes)} resolved "
+            "development/optional group dependencies are available."
+        )
+    elif unsupported_manifests:
+        graph_status = "manifest_unsupported"
+        status_message = (
+            f"Manifest support incomplete — {len(unsupported_manifests)} unsupported "
+            "or ambiguous manifest entries."
+        )
+    elif res_ok is False:
+        graph_status = "resolution_incomplete"
+        status_message = (
+            f"Dependency resolution incomplete: {len(unresolved_pkgs)} dependencies could not be resolved."
+            if unresolved_pkgs
+            else (failure_reasons[0] if failure_reasons else "Dependency resolution did not complete.")
+        )
+    else:
+        graph_status = "no_dependencies"
+        status_message = "No dependency relationships found in the repository manifests."
+
     return GraphResponse(
         snapshot_id=snapshot_id,
         commit_sha=snap.commit_sha,
         nodes=node_dtos,
         edges=filtered_edges,
-        stats=snap.stats,
+        stats=stats,
+        graph_status=graph_status,
+        status_message=status_message,
+        group_nodes=group_nodes,
+        group_edges=group_edges,
+        unresolved_details=unresolved_details,
     )
 
 
@@ -469,6 +557,15 @@ def compare_package_versions(
     db: Session = Depends(get_db),
 ) -> PackageVersionComparison:
     require_snapshot_access(db, snapshot_id, current_user)
+    if target_version is not None:
+        target_version = target_version.strip()
+        try:
+            Version(target_version)
+        except InvalidVersion as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid target version: {target_version!r}",
+            ) from exc
 
     norm_pkg = canonicalize_name(package_name)
     nodes = db.scalars(select(PackageNode).where(PackageNode.snapshot_id == snapshot_id)).all()
@@ -485,6 +582,13 @@ def compare_package_versions(
 
     latest = pypi_info.get("latest_version")
     compare_to = target_version or latest
+    compatibility_status = "compared" if compare_to else "candidate_unavailable"
+    if compare_to:
+        try:
+            Version(str(compare_to))
+        except InvalidVersion:
+            compare_to = None
+            compatibility_status = "candidate_unavailable"
 
     usages = db.scalars(
         select(ApiUsage).where(
@@ -556,6 +660,8 @@ def compare_package_versions(
         snapshot_id=snapshot_id,
         package_name=norm_pkg,
         current_version=node.resolved_version,
+        compared_version=str(compare_to) if compare_to else None,
+        compatibility_status=compatibility_status,
         available_versions=pypi_info.get("available_versions", []),
         latest_version=latest,
         metadata_error=pypi_info.get("error"),

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import {
@@ -27,8 +27,10 @@ export default function OverviewDashboardPage() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
 
   const loadDashboard = useCallback(async (selectedRepoId: string, silent = false) => {
+    const seq = ++requestSeqRef.current;
     if (!silent) setLoading(true);
     setRefreshing(true);
     try {
@@ -36,14 +38,18 @@ export default function OverviewDashboardPage() {
         dtmApi.getDashboardSummary(selectedRepoId || undefined),
         dtmApi.listRepositories(),
       ]);
+      if (seq !== requestSeqRef.current) return;
       setSummary(sumData);
       setRepos(repoData.items);
       setError(null);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load dashboard summary");
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (seq === requestSeqRef.current) {
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
@@ -122,10 +128,10 @@ export default function OverviewDashboardPage() {
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Reliability &amp; Dependency Overview
+            DepInsight Overview
           </h1>
           <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">
-            Real-time portfolio telemetry computed from persisted snapshots, OSV scans, and sandbox runs.
+            Repository health, vulnerability exposure, and upgrade readiness at a glance.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -164,6 +170,15 @@ export default function OverviewDashboardPage() {
       </div>
 
       {/* KPI Row */}
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-600 dark:text-rose-200"
+        >
+          {error}
+        </div>
+      )}
+
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {kpis.map((item) => {
           const Icon = item.icon;
@@ -368,9 +383,12 @@ export default function OverviewDashboardPage() {
                       />
                     </div>
                     {job.error_message && (
-                      <p className="mt-1.5 truncate text-[11px] text-rose-500" title={job.error_message}>
-                        {job.error_message}
-                      </p>
+                      <details className="mt-1.5 text-[11px] text-rose-500">
+                        <summary className="cursor-pointer font-medium">
+                          Error details
+                        </summary>
+                        <p className="mt-1 break-words text-rose-400">{job.error_message}</p>
+                      </details>
                     )}
                   </div>
                 ))}

@@ -136,11 +136,28 @@ def _fallback_answer(
             )
             tools_used.append("get_vulnerabilities")
             scan_info = vulns.get("scan_summary", {})
-            if scan_info.get("complete_scans", 0) == 0:
+            incomplete_scans = int(
+                scan_info.get(
+                    "incomplete_or_not_requested_scans",
+                    scan_info.get("incomplete_or_unavailable", 0),
+                )
+            )
+            scan_status = str(summary.get("osv_scan_status", "not_requested"))
+            scan_incomplete = scan_status != "available" or incomplete_scans > 0
+            if scan_incomplete:
+                findings = ""
+                if vulns.get("items"):
+                    findings = "\n\nRecorded findings from available scans:\n" + "\n".join(
+                        f"- **`{v['package_name']}@{v['installed_version']}`** — "
+                        f"`{v['advisory_id']}` (**{v['severity'].upper()}**): {v['summary']} "
+                        f"(Fixed in: `{', '.join(v['fixed_versions']) or 'none listed'}`)"
+                        for v in vulns["items"][:6]
+                    )
                 sections.append(
                     f"### Vulnerability & Risk Status (`{summary.get('name')}`)\n"
-                    f"- **OSV Scan Status:** `{summary.get('osv_scan_status', 'not_requested')}` (cannot confirm zero vulnerabilities until a network OSV scan completes).\n"
+                    f"- **OSV Scan Status:** `{scan_status}`; {incomplete_scans} latest snapshot(s) were incomplete or not requested, so these results cannot confirm zero vulnerabilities.\n"
                     f"- **Outdated Direct Packages:** {summary.get('outdated_direct_count', 0)}"
+                    f"{findings}"
                 )
             elif not vulns.get("items"):
                 sections.append(

@@ -34,6 +34,14 @@ class SandboxExecutionResult:
     logs_excerpt: str = ""
     error_reason: str | None = None
     run_id: str | None = None
+    deselected_count: int = 0
+    timeout_occurred: bool = False
+    install_status: str = "completed"  # completed | failed | timeout | skipped
+    discovery_status: str = "discovered"  # discovered | collection_failed | empty_test_suite | skipped
+    error_categories: list[dict] = field(default_factory=list)
+    stdout_excerpt: str = ""
+    stderr_excerpt: str = ""
+    junit_xml_present: bool = False
 
 
 def _normalize_target_specifier(package: str, specifier: str) -> str:
@@ -88,36 +96,38 @@ def _expand_requirements_lines(
     return expanded
 
 
-def _build_target_requirements(
-    worktree_dir: Path,
-    target_packages: dict[str, str] | None,
-) -> str:
-    """Build target requirements text without modifying original repo files."""
-    base_lines: list[str] = []
+def _find_runtime_requirements_files(worktree_dir: Path) -> list[Path]:
+    """Locate primary runtime requirements file(s) safely inside worktree_dir."""
     req_file = worktree_dir / "requirements.txt"
     if req_file.is_file():
-        base_lines = _expand_requirements_lines(req_file, worktree_dir)
+        return [req_file]
+    if (worktree_dir / "pyproject.toml").is_file():
+        return []
+    dev_tokens = {"dev", "test", "tests", "testing", "lint", "docs", "doc", "typing", "ci", "optional", "quality"}
+    candidates: list[Path] = []
+    for path in sorted(worktree_dir.glob("requirements*.txt")):
+        stem = path.stem.lower()
+        suffix = next((stem[len(f"requirements{sep}"):] for sep in ("-", "_", ".") if stem.startswith(f"requirements{sep}")), "")
+        if suffix not in dev_tokens:
+            candidates.append(path)
+    req_dir = worktree_dir / "requirements"
+    if req_dir.is_dir():
+        for path in sorted(req_dir.glob("*.txt")):
+            if path.stem.lower() not in dev_tokens:
+                candidates.append(path)
+    return candidates
 
+
+def _apply_target_overrides(
+    raw_lines: list[str],
+    targets: dict[str, Requirement],
+    *,
+    append_unmatched_targets: bool,
+) -> list[str]:
     updated: list[str] = []
-    targets: dict[str, Requirement] = {}
-    for package, specifier in (target_packages or {}).items():
-        norm_spec = _normalize_target_specifier(package, specifier)
-        try:
-            target = Requirement(f"{package}{norm_spec}")
-        except InvalidRequirement as exc:
-            raise ValueError(
-                f"Invalid target requirement for {package!r}: {specifier!r}"
-            ) from exc
-        normalized_name = canonicalize_name(target.name)
-        if normalized_name in targets:
-            raise ValueError(
-                f"Multiple target requirements use the package name {target.name!r}."
-            )
-        targets[normalized_name] = target
-
     seen: set[str] = set()
 
-    for line in base_lines:
+    for line in raw_lines:
         requirement_text = line.partition(" #")[0].strip()
         try:
             requirement = Requirement(requirement_text)
@@ -151,11 +161,166 @@ def _build_target_requirements(
             target_text += f"; {marker}"
         updated.append(str(Requirement(target_text)))
 
-    for normalized_name, target in targets.items():
-        if normalized_name not in seen:
-            updated.append(str(target))
+    if append_unmatched_targets:
+        for normalized_name, target in targets.items():
+            if normalized_name not in seen:
+                updated.append(str(target))
+    return updated
 
-    return "\n".join(updated) + "\n"
+
+def _parse_targets_map(target_packages: dict[str, str] | None) -> dict[str, Requirement]:
+    targets: dict[str, Requirement] = {}
+    for package, specifier in (target_packages or {}).items():
+        norm_spec = _normalize_target_specifier(package, specifier)
+        try:
+            target = Requirement(f"{package}{norm_spec}")
+        except InvalidRequirement as exc:
+            raise ValueError(
+                f"Invalid target requirement for {package!r}: {specifier!r}"
+            ) from exc
+        normalized_name = canonicalize_name(target.name)
+        if normalized_name in targets:
+            raise ValueError(
+                f"Multiple target requirements use the package name {target.name!r}."
+            )
+        targets[normalized_name] = target
+    return targets
+
+
+def _format_parsed_req(req) -> str:
+    extras = f"[{','.join(req.extras)}]" if req.extras else ""
+    if req.url:
+        line = f"{req.name}{extras} @ {req.url}"
+    else:
+        line = f"{req.name}{extras}{req.specifier}"
+    if req.marker:
+        line += f"; {req.marker}"
+    return line
+
+
+def _build_target_requirements(
+    worktree_dir: Path,
+    target_packages: dict[str, str] | None,
+) -> str:
+    """Build target runtime requirements text without modifying original repo files."""
+    base_lines: list[str] = []
+    runtime_req_files = _find_runtime_requirements_files(worktree_dir)
+    if runtime_req_files:
+        for req_file in runtime_req_files:
+            base_lines.extend(_expand_requirements_lines(req_file, worktree_dir))
+    else:
+        from app.analyzers.manifest_parser import parse_repository_manifests
+
+        parsed = parse_repository_manifests(worktree_dir)
+        for req in parsed.requirements:
+            if req.is_optional or req.is_constraint:
+                continue
+            base_lines.append(_format_parsed_req(req))
+
+    targets = _parse_targets_map(target_packages)
+    updated = _apply_target_overrides(base_lines, targets, append_unmatched_targets=True)
+    return "\n".join(updated) + "\n" if updated else ""
+
+
+def _build_test_requirements_and_self_flag(
+    worktree_dir: Path,
+    target_packages: dict[str, str] | None,
+) -> tuple[str, bool]:
+    """Extract test/dev requirements (e.g. pytest-httpbin, trustme) and detect self-package install."""
+    import tomllib
+
+    targets = _parse_targets_map(target_packages)
+    self_pkg_name: str | None = None
+    optional_extras_map: dict[str, list[str]] = {}
+    dep_groups_map: dict[str, list[str]] = {}
+    pyproject = worktree_dir / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            pdata = tomllib.loads(pyproject.read_text(encoding="utf-8", errors="replace"))
+            project = pdata.get("project", {}) if isinstance(pdata, dict) else {}
+            if isinstance(project, dict) and isinstance(project.get("name"), str):
+                self_pkg_name = canonicalize_name(project["name"])
+            raw_opt = project.get("optional-dependencies", {}) if isinstance(project, dict) else {}
+            if isinstance(raw_opt, dict):
+                for k, v in raw_opt.items():
+                    if isinstance(v, list):
+                        optional_extras_map[canonicalize_name(str(k))] = [str(item) for item in v]
+        except Exception:
+            pass
+
+    from app.analyzers.manifest_parser import parse_repository_manifests
+
+    parsed = parse_repository_manifests(worktree_dir)
+    for req in parsed.requirements:
+        if req.is_optional and req.dependency_group:
+            dep_groups_map.setdefault(canonicalize_name(req.dependency_group), []).append(
+                _format_parsed_req(req)
+            )
+
+    requested_test_extras: set[str] = set()
+    test_lines: list[str] = []
+    dev_file_candidates = [
+        p
+        for p in sorted(worktree_dir.glob("requirements*.txt"))
+        if any(tok in p.stem.lower() for tok in ("dev", "test", "ci"))
+    ]
+    req_dir = worktree_dir / "requirements"
+    if req_dir.is_dir():
+        dev_file_candidates.extend(
+            p
+            for p in sorted(req_dir.glob("*.txt"))
+            if any(tok in p.stem.lower() for tok in ("dev", "test", "ci"))
+        )
+
+    for dev_file in dev_file_candidates:
+        for line in _expand_requirements_lines(dev_file, worktree_dir):
+            stripped = line.partition(" #")[0].strip()
+            editable_match = re.match(r"^(?:-e|--editable)\s+\.\[(?P<extras>[^\]]+)\]$", stripped)
+            if editable_match:
+                for extra in editable_match.group("extras").split(","):
+                    if extra.strip():
+                        requested_test_extras.add(canonicalize_name(extra.strip()))
+                continue
+            if re.match(r"^(?:-e|--editable)\s+\.$", stripped) or stripped.startswith("-"):
+                continue
+            try:
+                req_obj = Requirement(stripped)
+                norm = canonicalize_name(req_obj.name)
+                if self_pkg_name and norm == self_pkg_name:
+                    for extra in req_obj.extras:
+                        requested_test_extras.add(canonicalize_name(extra))
+                    continue
+                if req_obj.marker and not req_obj.marker.evaluate():
+                    continue
+            except Exception:
+                pass
+            test_lines.append(stripped)
+
+    for grp_name in ("test", "tests", "testing", "dev"):
+        for raw_dep in dep_groups_map.get(grp_name, []) + optional_extras_map.get(grp_name, []):
+            try:
+                req_obj = Requirement(raw_dep)
+                norm = canonicalize_name(req_obj.name)
+                if self_pkg_name and norm == self_pkg_name:
+                    for extra in req_obj.extras:
+                        requested_test_extras.add(canonicalize_name(extra))
+                    continue
+            except Exception:
+                pass
+            test_lines.append(raw_dep)
+
+    for extra_name in sorted(requested_test_extras):
+        for raw_dep in optional_extras_map.get(extra_name, []):
+            test_lines.append(raw_dep)
+
+    # Deduplicate test lines and ensure target_packages pins override any conflicting test pins
+    deduped = list(dict.fromkeys(line for line in test_lines if line.strip()))
+    final_test_lines = _apply_target_overrides(deduped, targets, append_unmatched_targets=False)
+    should_install_local = (
+        (pyproject.is_file() or (worktree_dir / "setup.py").is_file() or (worktree_dir / "setup.cfg").is_file())
+        and (self_pkg_name is None or self_pkg_name not in targets)
+    )
+    return ("\n".join(final_test_lines) + "\n" if final_test_lines else ""), should_install_local
 
 
 def _ensure_docker_available() -> bool:
@@ -303,11 +468,18 @@ def run_in_hardened_sandbox(
         )
 
     worktree_dir = worktree_dir.resolve()
+    test_req_text, install_local_pkg = _build_test_requirements_and_self_flag(
+        worktree_dir, target_packages
+    )
     execution_id = _new_execution_id()
     out_dir = (worktree_dir.parent / f"{run_id}-{execution_id}-out").resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     if req_text.strip():
         (out_dir / "target-requirements.txt").write_text(req_text, encoding="utf-8")
+    if test_req_text.strip():
+        (out_dir / "test-requirements.txt").write_text(test_req_text, encoding="utf-8")
+    if install_local_pkg:
+        (out_dir / "install-local-pkg").write_text("1\n", encoding="utf-8")
 
     if selected_nodeids:
         test_args.extend(selected_nodeids)
@@ -387,29 +559,39 @@ def run_in_hardened_sandbox(
                 )
             volumes_created.append(volume)
 
-        for volume in (venv_vol, out_vol):
-            chown = subprocess.run(
-                [
-                    "docker",
-                    "run",
-                    "--rm",
-                    "--entrypoint",
-                    "sh",
-                    "--mount",
-                    f"type=volume,source={volume},target={'/opt/target-venv' if volume == venv_vol else '/out'}",
-                    "alpine:3.20",
-                    "-c",
-                    f"mkdir -p {'/opt/target-venv' if volume == venv_vol else '/out'} && chown -R 10001:10001 {'/opt/target-venv' if volume == venv_vol else '/out'}",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
+        # Initialize both writable sandbox volumes in one ephemeral container startup.
+        chown = subprocess.run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--network",
+                "none",
+                "--cap-drop",
+                "ALL",
+                "--cap-add",
+                "CHOWN",
+                "--security-opt",
+                "no-new-privileges:true",
+                "--entrypoint",
+                "sh",
+                "--mount",
+                f"type=volume,source={venv_vol},target=/opt/target-venv",
+                "--mount",
+                f"type=volume,source={out_vol},target=/out",
+                "alpine:3.20",
+                "-c",
+                "mkdir -p /opt/target-venv /out && chown -R 10001:10001 /opt/target-venv /out",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if chown.returncode != 0:
+            raise RuntimeError(
+                f"Docker output/venv initialization failed: {chown.stderr[-500:]}"
             )
-            if chown.returncode != 0:
-                raise RuntimeError(
-                    f"Docker output/venv initialization failed: {chown.stderr[-500:]}"
-                )
 
         copy_ttl = str(max(600, settings.sandbox_timeout_seconds * 2 + 120))
         copy_container_proc = subprocess.run(
@@ -537,6 +719,9 @@ def run_in_hardened_sandbox(
                 logs_excerpt=err_log,
                 error_reason="install_failed",
                 run_id=run_id,
+                install_status="failed",
+                discovery_status="skipped",
+                stderr_excerpt=err_log[:4000],
             )
 
         elif inst_proc is not None:
@@ -591,22 +776,37 @@ def run_in_hardened_sandbox(
                 elapsed = int((time.monotonic() - start) * 1000)
                 subprocess.run(["docker", "kill", test_container], capture_output=True, check=False)
                 _copy_sandbox_output((copy_container, test_container), out_dir)
+                junit = parse_junit_xml(out_dir / "junit.xml")
+                logs = _read_bounded_logs(out_dir, "Sandbox test execution timed out.")
                 result = SandboxExecutionResult(
                     container_image=settings.sandbox_image,
                     command=cmd_str,
                     install_exit_code=0,
                     test_exit_code=124,
                     duration_ms=elapsed,
-                    junit=ParsedJUnitResult(),
-                    logs_excerpt=_read_bounded_logs(out_dir, "Sandbox test execution timed out."),
+                    junit=junit,
+                    logs_excerpt=logs,
                     error_reason="sandbox_timeout",
                     run_id=run_id,
+                    timeout_occurred=True,
+                    install_status="completed",
+                    discovery_status="collection_failed" if junit.total == 0 else "discovered",
+                    error_categories=[{"category": "timeout", "signature": "Sandbox test execution timed out", "count": 1, "sample_nodeids": []}],
+                    stdout_excerpt=_read_file_bounded(out_dir / "stdout.log"),
+                    stderr_excerpt=_read_file_bounded(out_dir / "stderr.log"),
+                    junit_xml_present=(out_dir / "junit.xml").is_file(),
                 )
             else:
                 elapsed = int((time.monotonic() - start) * 1000)
                 _copy_sandbox_output((copy_container, test_container), out_dir)
 
                 junit = parse_junit_xml(out_dir / "junit.xml")
+                stdout_txt = _read_file_bounded(out_dir / "stdout.log", limit=12000)
+                stderr_txt = _read_file_bounded(out_dir / "stderr.log", limit=8000)
+                deselected_match = re.search(r"\b(\d+)\s+deselected\b", stdout_txt)
+                deselected_count = int(deselected_match.group(1)) if deselected_match else 0
+                junit.deselected = deselected_count
+
                 collected = []
                 if (out_dir / "collected.txt").is_file():
                     collected = [
@@ -632,6 +832,16 @@ def run_in_hardened_sandbox(
                     except (OSError, json.JSONDecodeError):
                         pass
 
+                from app.sandbox_runner.junit_parser import group_error_categories
+
+                err_cats = group_error_categories(junit.cases)
+                if test_proc.returncode == 5 or (junit.total == 0 and deselected_count == 0 and "no tests ran" in stdout_txt.lower()):
+                    discovery_status = "empty_test_suite"
+                elif junit.malformed or (test_proc.returncode == 2 and junit.total == 0):
+                    discovery_status = "collection_failed"
+                else:
+                    discovery_status = "discovered"
+
                 result = SandboxExecutionResult(
                     container_image=settings.sandbox_image,
                     command=cmd_str,
@@ -644,6 +854,14 @@ def run_in_hardened_sandbox(
                     pip_freeze=freeze,
                     logs_excerpt=_read_bounded_logs(out_dir, test_proc.stderr),
                     run_id=run_id,
+                    deselected_count=deselected_count,
+                    timeout_occurred=False,
+                    install_status="completed",
+                    discovery_status=discovery_status,
+                    error_categories=err_cats,
+                    stdout_excerpt=stdout_txt[-6000:],
+                    stderr_excerpt=stderr_txt[-4000:],
+                    junit_xml_present=(out_dir / "junit.xml").is_file(),
                 )
 
         else:
@@ -658,6 +876,9 @@ def run_in_hardened_sandbox(
                 logs_excerpt=_read_bounded_logs(out_dir, "Sandbox installation timed out."),
                 error_reason="sandbox_timeout",
                 run_id=run_id,
+                timeout_occurred=True,
+                install_status="timeout",
+                discovery_status="skipped",
             )
     except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
         elapsed = int((time.monotonic() - start) * 1000)
@@ -682,6 +903,15 @@ def run_in_hardened_sandbox(
                 result.error_reason = "cleanup_failed"
 
     return result
+
+
+def _read_file_bounded(path: Path, *, limit: int = 4000) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[-limit:]
+    except OSError:
+        return ""
 
 
 def _read_bounded_logs(out_dir: Path, fallback: str) -> str:

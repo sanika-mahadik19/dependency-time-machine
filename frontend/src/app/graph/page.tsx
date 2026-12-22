@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { DependencyCanvas } from "@/components/graph/dependency-canvas";
 import { PanelSkeleton } from "@/components/skeleton";
@@ -21,14 +21,18 @@ export default function PortfolioGraphPage() {
   const [graph, setGraph] = useState<GraphResponse | null>(null);
   const [selectedPkg, setSelectedPkg] = useState<PackageNodeDTO | null>(null);
   const [pkgComparison, setPkgComparison] = useState<PackageVersionComparison | null>(null);
+  const [showDevGroups, setShowDevGroups] = useState(false);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const inspectSeqRef = useRef(0);
 
   useEffect(() => {
+    let active = true;
     dtmApi
       .listRepositories()
       .then((res) => {
+        if (!active) return;
         setRepos(res.items);
         if (res.items[0]) {
           setSelectedRepoId(res.items[0].id);
@@ -37,19 +41,25 @@ export default function PortfolioGraphPage() {
         }
       })
       .catch((err) => {
+        if (!active) return;
         setError(err instanceof Error ? err.message : "Failed to load repositories");
         setLoading(false);
       });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
     if (!selectedRepoId) return;
+    let active = true;
     setLoading(true);
     setSelectedPkg(null);
     setPkgComparison(null);
     dtmApi
       .getRepository(selectedRepoId)
       .then((detail) => {
+        if (!active) return;
         setRepoDetail(detail);
         if (detail.snapshots[0]) {
           setSelectedSnapshotId(detail.snapshots[0].id);
@@ -60,39 +70,66 @@ export default function PortfolioGraphPage() {
         }
       })
       .catch((err) => {
+        if (!active) return;
         setError(err instanceof Error ? err.message : "Failed to load repository snapshots");
         setLoading(false);
       });
+    return () => {
+      active = false;
+    };
   }, [selectedRepoId]);
 
   useEffect(() => {
     if (!selectedSnapshotId) return;
+    let active = true;
     setLoading(true);
     dtmApi
       .getSnapshotGraph(selectedSnapshotId)
       .then((data) => {
+        if (!active) return;
         setGraph(data);
+        setShowDevGroups(data.nodes.length === 0 && (data.group_nodes?.length ?? 0) > 0);
         setError(null);
       })
       .catch((err) => {
+        if (!active) return;
         setError(err instanceof Error ? err.message : "Failed to load graph");
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
   }, [selectedSnapshotId]);
 
   const handleInspectPackage = async (pkg: PackageNodeDTO) => {
+    const seq = ++inspectSeqRef.current;
     setSelectedPkg(pkg);
     setPkgComparison(null);
-    if (!selectedSnapshotId) return;
+    if (!selectedSnapshotId || (pkg.dependency_scope && pkg.dependency_scope !== "runtime")) return;
     try {
       const cmp = await dtmApi.comparePackageVersions(selectedSnapshotId, pkg.name);
-      setPkgComparison(cmp);
+      if (inspectSeqRef.current === seq) {
+        setPkgComparison(cmp);
+      }
     } catch {
-      setPkgComparison(null);
+      if (inspectSeqRef.current === seq) {
+        setPkgComparison(null);
+      }
     }
   };
 
-  const filteredNodes = (graph?.nodes ?? []).filter((n) =>
+  const displayNodes = [
+    ...(graph?.nodes ?? []),
+    ...(showDevGroups ? (graph?.group_nodes ?? []) : []),
+  ];
+  const displayEdges = [
+    ...(graph?.edges ?? []),
+    ...(showDevGroups ? (graph?.group_edges ?? []) : []),
+  ];
+
+  const filteredNodes = displayNodes.filter((n) =>
     !search.trim() ? true : n.name.toLowerCase().includes(search.trim().toLowerCase())
   );
 
@@ -171,25 +208,121 @@ export default function PortfolioGraphPage() {
         </div>
       </div>
 
-      {/* Legend */}
-      <div className="flex flex-wrap gap-3 text-xs text-slate-600 dark:text-slate-300">
-        <span className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1">
-          <span className="h-2.5 w-2.5 rounded-full bg-sky-400" /> Direct Dependency
-        </span>
-        <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-500/40 bg-slate-500/10 px-2.5 py-1">
-          <span className="h-2.5 w-2.5 rounded-full bg-slate-400" /> Transitive Dependency
-        </span>
-        <span className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1">
-          <span className="h-2.5 w-2.5 rounded-full bg-rose-500" /> Vulnerable (OSV)
-        </span>
-        <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1">
-          <span className="h-2.5 w-2.5 rounded-full bg-amber-400" /> Outdated vs PyPI
-        </span>
+      {/* Legend & Group Toggle */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-3 text-xs text-slate-600 dark:text-slate-300">
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1">
+            <span className="h-2.5 w-2.5 rounded-full bg-sky-400" /> Direct Dependency
+          </span>
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-slate-500/40 bg-slate-500/10 px-2.5 py-1">
+            <span className="h-2.5 w-2.5 rounded-full bg-slate-400" /> Transitive Dependency
+          </span>
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-purple-500/40 bg-purple-500/10 px-2.5 py-1">
+            <span className="h-2.5 w-2.5 rounded-full bg-purple-400" /> Dev / Optional Group
+          </span>
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1">
+            <span className="h-2.5 w-2.5 rounded-full bg-rose-500" /> Vulnerable (OSV)
+          </span>
+          <span className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1">
+            <span className="h-2.5 w-2.5 rounded-full bg-amber-400" /> Outdated vs PyPI
+          </span>
+        </div>
+
+        {(graph?.group_nodes?.length ?? 0) > 0 && (
+          <label className="inline-flex cursor-pointer items-center gap-2 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+            <input
+              type="checkbox"
+              checked={showDevGroups}
+              onChange={(e) => setShowDevGroups(e.target.checked)}
+              className="rounded border-slate-400"
+            />
+            Show Dev / Optional Groups ({graph?.group_nodes?.length ?? 0})
+          </label>
+        )}
       </div>
+
+      {graph && (
+        <div className="space-y-2">
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">Total Nodes</div>
+              <div className="text-base font-bold text-slate-900 dark:text-white">{displayNodes.length}</div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">Relationships</div>
+              <div className="text-base font-bold text-slate-900 dark:text-white">{displayEdges.length}</div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">Direct</div>
+              <div className="text-base font-bold text-sky-600 dark:text-sky-400">
+                {graph.nodes.filter((n) => n.is_direct).length}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">Transitive</div>
+              <div className="text-base font-bold text-slate-700 dark:text-slate-200">
+                {graph.nodes.filter((n) => !n.is_direct).length}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">Unresolved</div>
+              <div className="text-base font-bold text-amber-600 dark:text-amber-400">
+                {typeof graph.stats.unresolved_count === "number" ? graph.stats.unresolved_count : 0}
+              </div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">Graph Status</div>
+              <div
+                className={`text-sm font-semibold ${
+                  graph.stats.resolution_success === true
+                    ? "text-emerald-600 dark:text-emerald-400"
+                    : "text-amber-600 dark:text-amber-400"
+                }`}
+              >
+                {graph.stats.resolution_success === true ? "Complete" : "Partial"}
+              </div>
+            </div>
+          </div>
+
+          {(graph.status_message || (graph.unresolved_details?.length ?? 0) > 0) && (
+            <div
+              role="status"
+              className={`rounded-xl border px-4 py-2.5 text-xs ${
+                graph.graph_status === "partially_available" ||
+                graph.graph_status === "resolution_incomplete" ||
+                graph.graph_status === "manifest_unsupported"
+                  ? "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200"
+                  : "border-sky-500/30 bg-sky-500/10 text-sky-800 dark:text-sky-200"
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium">
+                  {graph.status_message || "Dependency graph ready."}
+                </span>
+              </div>
+              {(graph.unresolved_details?.length ?? 0) > 0 && (
+                <details className="mt-1.5">
+                  <summary className="cursor-pointer font-medium underline decoration-dotted underline-offset-2">
+                    View {graph.unresolved_details!.length} unresolved package details
+                  </summary>
+                  <ul className="mt-1.5 list-inside list-disc space-y-0.5 text-[11px]">
+                    {graph.unresolved_details!.map((d, idx) => (
+                      <li key={`${idx}-${d.package_name}`}>
+                        <span className="font-medium">{d.package_name}</span>
+                        {d.reason ? `: ${d.reason}` : ""}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {loading ? (
         <PanelSkeleton height="h-[520px]" />
-      ) : !graph || graph.nodes.length === 0 ? (
+      ) : !graph || displayNodes.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
           {repos.length === 0 ? (
             <>
@@ -200,15 +333,15 @@ export default function PortfolioGraphPage() {
               to visualize its dependency graph.
             </>
           ) : (
-            "Selected snapshot does not contain resolved dependency nodes."
+            graph?.status_message || "Selected snapshot does not contain resolved dependency nodes."
           )}
         </div>
       ) : (
         <div className="grid gap-6 lg:grid-cols-3">
           <div className="lg:col-span-2 space-y-4">
             <DependencyCanvas
-              nodes={graph.nodes}
-              edges={graph.edges}
+              nodes={displayNodes}
+              edges={displayEdges}
               onSelectPackage={(pkg) => void handleInspectPackage(pkg)}
             />
           </div>

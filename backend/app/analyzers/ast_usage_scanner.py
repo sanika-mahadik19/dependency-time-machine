@@ -18,6 +18,12 @@ IMPORT_TO_DIST: dict[str, str] = {
     "jwt": "pyjwt",
     "dateutil": "python-dateutil",
     "pydantic_settings": "pydantic-settings",
+    "attr": "attrs",
+    "Crypto": "pycryptodome",
+    "git": "gitpython",
+    "MySQLdb": "mysqlclient",
+    "fitz": "pymupdf",
+    "pkg_resources": "setuptools",
 }
 
 SKIP_DIRS = {".git", ".venv", "venv", "__pycache__", "node_modules", "build", "dist", ".pytest_cache"}

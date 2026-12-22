@@ -7,6 +7,12 @@ import { DependencyCanvas } from "@/components/graph/dependency-canvas";
 import { dtmApi } from "@/lib/api-client";
 import type { GraphResponse, PackageNodeDTO, SnapshotSummary } from "@/lib/types";
 
+function diagnosticStrings(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string")
+    : [];
+}
+
 export default function TemporalGraphPage() {
   const { repoId } = useParams<{ repoId: string }>();
   const search = useSearchParams();
@@ -24,6 +30,7 @@ export default function TemporalGraphPage() {
     Record<string, "added" | "upgraded" | "downgraded" | "removed">
   >({});
   const [selectedNode, setSelectedNode] = useState<PackageNodeDTO | null>(null);
+  const [showDevGroups, setShowDevGroups] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -65,10 +72,15 @@ export default function TemporalGraphPage() {
     setLoadingGraph(true);
     setGraphError(null);
     setGraph(null);
+    setSelectedNode(null);
     void dtmApi
       .getSnapshotGraph(activeSnapId, depth)
       .then((response) => {
-        if (active) setGraph(response);
+        if (!active) return;
+        setGraph(response);
+        setShowDevGroups(
+          response.nodes.length === 0 && (response.group_nodes?.length ?? 0) > 0
+        );
       })
       .catch((cause: unknown) => {
         if (active) {
@@ -111,8 +123,18 @@ export default function TemporalGraphPage() {
     };
   }, [activeSnapId, compareSnapId]);
 
+  const resolutionFailures = diagnosticStrings(graph?.stats.resolution_failures);
+  const manifestWarnings = diagnosticStrings(graph?.stats.manifest_warnings);
+  const unsupportedManifests = diagnosticStrings(graph?.stats.unsupported_manifests);
+  const unresolvedPackages = diagnosticStrings(graph?.stats.unresolved_packages);
+  const diagnosticCount =
+    resolutionFailures.length +
+    manifestWarnings.length +
+    unsupportedManifests.length +
+    unresolvedPackages.length;
+
   return (
-    <div className="space-y-4">
+    <div className="min-w-0 space-y-4">
       {(snapshotError || graphError) && (
         <div role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-4 text-sm text-rose-300">
           {snapshotError || graphError}
@@ -124,10 +146,10 @@ export default function TemporalGraphPage() {
         </p>
       )}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <h1 className="text-xl font-bold text-white">Temporal Dependency Graph</h1>
+        <h1 className="text-xl font-bold text-slate-900 dark:text-white">Temporal Dependency Graph</h1>
         <div className="flex flex-wrap items-center gap-3 text-sm">
           <select
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
             value={activeSnapId}
             onChange={(e) => setActiveSnapId(e.target.value)}
           >
@@ -138,7 +160,7 @@ export default function TemporalGraphPage() {
             ))}
           </select>
           <select
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5"
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-white"
             value={compareSnapId}
             onChange={(e) => setCompareSnapId(e.target.value)}
           >
@@ -149,7 +171,7 @@ export default function TemporalGraphPage() {
               </option>
             ))}
           </select>
-          <label className="flex items-center gap-2 text-xs text-slate-300">
+          <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
             Depth {depth}
             <input
               type="range"
@@ -159,91 +181,176 @@ export default function TemporalGraphPage() {
               onChange={(e) => setDepth(Number(e.target.value))}
             />
           </label>
+          {(graph?.group_nodes?.length ?? 0) > 0 && (
+            <label className="flex items-center gap-1.5 text-xs text-slate-700 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={showDevGroups}
+                onChange={(e) => setShowDevGroups(e.target.checked)}
+              />
+              Dev/Optional ({graph?.group_nodes?.length ?? 0})
+            </label>
+          )}
         </div>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-4">
-        <div className="lg:col-span-3">
+      <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(16rem,1fr)]">
+        <div className="min-w-0">
           {!loadingSnapshots && snapshots.length === 0 && !snapshotError && (
             <div className="mb-3 rounded-xl border border-slate-800 bg-slate-900/50 p-4 text-sm text-slate-400">
-              No snapshots are available for this repository yet.
+              No snapshots are available for this repository yet. If ingestion was just started, wait for the worker job to finish.
             </div>
           )}
           {graph && (
-            <section
-              aria-live="polite"
-              className={`mb-3 rounded-xl border p-4 text-sm ${
-                graph.stats.resolution_success === true
-                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-100"
-                  : "border-amber-500/30 bg-amber-500/10 text-amber-100"
-              }`}
-            >
-              <div className="font-semibold">
-                Dependency resolution:{" "}
-                {graph.stats.resolution_success === true ? "complete" : "incomplete"}
+            <section aria-live="polite" className="mb-3 space-y-2">
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+                <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">Total Nodes</div>
+                  <div className="text-base font-bold text-slate-900 dark:text-white">
+                    {graph.nodes.length + (showDevGroups ? (graph.group_nodes?.length ?? 0) : 0)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">Relationships</div>
+                  <div className="text-base font-bold text-slate-900 dark:text-white">
+                    {graph.edges.length + (showDevGroups ? (graph.group_edges?.length ?? 0) : 0)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">Direct</div>
+                  <div className="text-base font-bold text-sky-600 dark:text-sky-400">
+                    {typeof graph.stats.direct_count === "number" ? graph.stats.direct_count : 0}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">Transitive</div>
+                  <div className="text-base font-bold text-slate-700 dark:text-slate-200">
+                    {graph.nodes.filter((node) => !node.is_direct).length}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">Unresolved</div>
+                  <div className="text-base font-bold text-amber-600 dark:text-amber-400">
+                    {typeof graph.stats.unresolved_count === "number" ? graph.stats.unresolved_count : 0}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-white px-3 py-2 dark:border-slate-800 dark:bg-slate-900/70">
+                  <div className="text-[11px] text-slate-500 dark:text-slate-400">Graph Status</div>
+                  <div
+                    className={`text-sm font-semibold ${
+                      graph.stats.resolution_success === true
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : "text-amber-600 dark:text-amber-400"
+                    }`}
+                  >
+                    {graph.stats.resolution_success === true ? "Complete" : "Incomplete"}
+                  </div>
+                </div>
               </div>
-              <div className="mt-1 text-xs">
-                {typeof graph.stats.direct_count === "number" ? graph.stats.direct_count : 0} direct ·{" "}
-                {graph.nodes.filter((node) => !node.is_direct).length} transitive ·{" "}
-                {typeof graph.stats.unresolved_count === "number"
-                  ? graph.stats.unresolved_count
-                  : 0}{" "}
-                unresolved ·{" "}
-                {typeof graph.stats.conflict_count === "number"
-                  ? graph.stats.conflict_count
-                  : 0}{" "}
-                conflicts
-              </div>
-              {Array.isArray(graph.stats.unresolved_packages) &&
-                graph.stats.unresolved_packages.length > 0 && (
-                  <p className="mt-2 text-xs">
-                    Unresolved:{" "}
-                    {graph.stats.unresolved_packages
-                      .filter((name): name is string => typeof name === "string")
-                      .join(", ")}
-                  </p>
-                )}
-              {Array.isArray(graph.stats.resolution_failures) &&
-                graph.stats.resolution_failures.length > 0 && (
-                  <ul className="mt-2 list-inside list-disc space-y-1 text-xs">
-                    {graph.stats.resolution_failures.map((reason, index) =>
-                      typeof reason === "string" ? (
-                        <li key={`${index}-${reason}`}>{reason}</li>
-                      ) : null
+
+              {(graph.status_message || manifestWarnings.length > 0 || diagnosticCount > 0) && (
+                <div
+                  className={`rounded-xl border px-4 py-2.5 text-xs ${
+                    graph.stats.resolution_success === true
+                      ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-900 dark:text-emerald-100"
+                      : "border-amber-500/30 bg-amber-500/10 text-amber-900 dark:text-amber-100"
+                  }`}
+                >
+                  <div className="font-medium">
+                    {graph.status_message ||
+                      `Dependency resolution ${graph.stats.resolution_success === true ? "complete" : "incomplete"}`}
+                  </div>
+                  {diagnosticCount > 0 && (
+                    <details className="mt-1.5">
+                      <summary className="cursor-pointer font-medium underline decoration-dotted underline-offset-2">
+                        View {diagnosticCount} resolution warning{diagnosticCount === 1 ? "" : "s"} &amp; unresolved details
+                      </summary>
+                      <div className="mt-2 max-h-56 space-y-3 overflow-y-auto rounded-lg bg-slate-950/80 p-3 text-slate-200">
+                        {unresolvedPackages.length > 0 && (
+                          <div>
+                            <h2 className="font-semibold">Unresolved packages ({unresolvedPackages.length})</h2>
+                            <p className="mt-1 break-words">{unresolvedPackages.join(", ")}</p>
+                          </div>
+                        )}
+                        {resolutionFailures.length > 0 && (
+                          <div>
+                            <h2 className="font-semibold">Resolution failures ({resolutionFailures.length})</h2>
+                            <ul className="mt-1 list-inside list-disc space-y-1">
+                              {resolutionFailures.map((reason, index) => (
+                                <li key={`${index}-${reason}`} className="break-words">{reason}</li>
+                              ))}
+                            </ul>
+                          </div>
                     )}
-                  </ul>
-                )}
-              {Array.isArray(graph.stats.unsupported_manifests) &&
-                graph.stats.unsupported_manifests.length > 0 && (
-                  <p className="mt-2 text-xs">
-                    Unsupported manifests:{" "}
-                    {graph.stats.unsupported_manifests
-                      .filter((name): name is string => typeof name === "string")
-                      .join(", ")}
-                  </p>
-                )}
+                    {manifestWarnings.length > 0 && (
+                      <div>
+                        <h2 className="font-semibold">Manifest warnings ({manifestWarnings.length})</h2>
+                        <ul className="mt-1 list-inside list-disc space-y-1">
+                          {manifestWarnings.map((warning, index) => (
+                            <li key={`${index}-${warning}`} className="break-words">{warning}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {unsupportedManifests.length > 0 && (
+                      <div>
+                        <h2 className="font-semibold">Unsupported manifests ({unsupportedManifests.length})</h2>
+                        <ul className="mt-1 list-inside list-disc space-y-1">
+                          {unsupportedManifests.map((manifest, index) => (
+                            <li key={`${index}-${manifest}`} className="break-words">{manifest}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                </details>
+                  )}
+                </div>
+              )}
             </section>
           )}
-          {loadingGraph ? (
-            <div className="flex h-[560px] items-center justify-center rounded-xl border border-slate-800 text-sm text-slate-400">
-              Loading dependency graph...
-            </div>
-          ) : graph && graph.nodes.length === 0 ? (
-            <div className="flex h-[560px] items-center justify-center rounded-xl border border-slate-800 text-sm text-slate-400">
-              No packages were resolved for this snapshot.
-            </div>
-          ) : graph ? (
-            <DependencyCanvas
-              nodes={graph.nodes}
-              edges={graph.edges}
-              diffHighlight={diffMap}
-              onSelectPackage={setSelectedNode}
-            />
-          ) : !snapshotError && !graphError && snapshots.length > 0 ? (
-            <div className="flex h-[560px] items-center justify-center rounded-xl border border-slate-800 text-sm text-slate-400">
-              Loading dependency graph...
-            </div>
-          ) : null}
+          {(() => {
+            const visibleNodes = [
+              ...(graph?.nodes ?? []),
+              ...(showDevGroups ? (graph?.group_nodes ?? []) : []),
+            ];
+            const visibleEdges = [
+              ...(graph?.edges ?? []),
+              ...(showDevGroups ? (graph?.group_edges ?? []) : []),
+            ];
+            if (loadingGraph) {
+              return (
+                <div className="flex h-[560px] items-center justify-center rounded-xl border border-slate-800 text-sm text-slate-400">
+                  Loading dependency graph...
+                </div>
+              );
+            }
+            if (graph && visibleNodes.length === 0) {
+              return (
+                <div className="flex h-[560px] items-center justify-center rounded-xl border border-slate-800 p-6 text-center text-sm text-slate-400">
+                  {graph.status_message || "No packages were resolved for this snapshot."}
+                </div>
+              );
+            }
+            if (graph) {
+              return (
+                <DependencyCanvas
+                  nodes={visibleNodes}
+                  edges={visibleEdges}
+                  diffHighlight={diffMap}
+                  onSelectPackage={setSelectedNode}
+                />
+              );
+            }
+            if (!snapshotError && !graphError && snapshots.length > 0) {
+              return (
+                <div className="flex h-[560px] items-center justify-center rounded-xl border border-slate-800 text-sm text-slate-400">
+                  Loading dependency graph...
+                </div>
+              );
+            }
+            return null;
+          })()}
           {diffError && (
             <p role="status" className="mt-2 text-xs text-amber-300">
               Comparison overlay unavailable: {diffError}

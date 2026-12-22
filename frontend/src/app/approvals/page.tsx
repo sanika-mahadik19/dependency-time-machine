@@ -41,8 +41,22 @@ export default function ApprovalsPage() {
     void loadApprovals();
   }, [loadApprovals]);
 
+  useEffect(() => {
+    if (!decisionTarget) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !submitting) {
+        setDecisionTarget(null);
+        setComment("");
+        setTargetRef("PR#1");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [decisionTarget, submitting]);
+
   const handleConfirmDecision = async () => {
     if (!decisionTarget) return;
+    setError(null);
     setSubmitting(true);
     try {
       if (decisionTarget.mode === "approve") {
@@ -356,7 +370,7 @@ export default function ApprovalsPage() {
                 <input
                   value={targetRef}
                   onChange={(e) => setTargetRef(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
+                  className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
                 />
               </div>
             )}
@@ -369,14 +383,19 @@ export default function ApprovalsPage() {
                 value={comment}
                 onChange={(e) => setComment(e.target.value)}
                 placeholder="Document reasoning and risk verification..."
-                className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950"
+                className="w-full rounded-xl border border-slate-300 bg-slate-50 px-3 py-2 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-white"
               />
             </div>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setDecisionTarget(null)}
-                className="rounded-xl border border-slate-300 px-4 py-2 text-sm dark:border-slate-700"
+                disabled={submitting}
+                onClick={() => {
+                  setDecisionTarget(null);
+                  setComment("");
+                  setTargetRef("PR#1");
+                }}
+                className="rounded-xl border border-slate-300 px-4 py-2 text-sm text-slate-700 dark:border-slate-700 dark:text-slate-200 disabled:opacity-50"
               >
                 Cancel
               </button>

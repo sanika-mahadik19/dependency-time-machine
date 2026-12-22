@@ -11,6 +11,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import sessionmaker
 
 from app.api.v1 import repositories as repositories_api
+from app.api.v1 import snapshots as snapshots_api
 from app.config import get_settings
 from app.db.base import Base
 from app.db.session import get_db
@@ -92,7 +93,10 @@ def _upload_clean_fixture(client: TestClient, name: str) -> str:
     return resp.json()["repository"]["id"]
 
 
-def test_dashboard_vulns_reports_diff_approvals_and_profile_flows(authed_client) -> None:
+def test_dashboard_vulns_reports_diff_approvals_and_profile_flows(
+    authed_client,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     client, TestingSession = authed_client
 
     repo_id = _upload_clean_fixture(client, "portfolio-repo")
@@ -118,6 +122,7 @@ def test_dashboard_vulns_reports_diff_approvals_and_profile_flows(authed_client)
         )
         db.commit()
         snap_id = str(snap.id)
+        package_name = node.name
 
     # Dashboard breakdown & repo filter
     dash = client.get(f"/api/v1/dashboard/summary?repo_id={repo_id}")
@@ -138,6 +143,24 @@ def test_dashboard_vulns_reports_diff_approvals_and_profile_flows(authed_client)
     assert vulns_payload["items"][0]["advisory_id"] == "GHSA-demo-1234"
     assert vulns_payload["items"][0]["risk_category"] == "High Risk"
     assert len(vulns_payload["items"][0]["references"]) >= 2
+
+    monkeypatch.setattr(
+        snapshots_api,
+        "fetch_pypi_package_info",
+        lambda _package: {"latest_version": "2.32.3", "available_versions": ["2.32.3"]},
+    )
+    invalid_version = client.get(
+        f"/api/v1/snapshots/{snap_id}/packages/{package_name}/versions",
+        params={"target_version": "not-a-version"},
+    )
+    assert invalid_version.status_code == 422
+    valid_version = client.get(
+        f"/api/v1/snapshots/{snap_id}/packages/{package_name}/versions",
+        params={"target_version": "2.32.3"},
+    )
+    assert valid_version.status_code == 200
+    assert valid_version.json()["compared_version"] == "2.32.3"
+    assert valid_version.json()["compatibility_status"] == "compared"
 
     # Scenario creation & diff
     sc_resp = client.post(

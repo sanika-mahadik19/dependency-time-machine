@@ -33,8 +33,8 @@ def ingest_repository_task(
 
         job.status = "running"
         job.started_at = datetime.now(UTC)
-        job.progress_pct = 15
-        job.current_step = "parsing_manifests_and_graph"
+        job.progress_pct = 5
+        job.current_step = "cloning_repository"
         db.commit()
 
         try:
@@ -97,16 +97,22 @@ def run_simulation_task(
 
         job.status = "running"
         job.started_at = datetime.now(UTC)
-        job.progress_pct = 20
-        job.current_step = "simulating_in_sandbox"
+        job.progress_pct = 15
+        job.current_step = "selecting_upgrade_candidates"
         db.commit()
 
         try:
+            def report_sim_progress(step: str, progress: int) -> None:
+                job.current_step = step
+                job.progress_pct = progress
+                db.commit()
+
             execute_scenario_simulation(
                 db,
                 scenario,
                 run_baseline=run_baseline,
                 enable_llm_investigation=enable_llm_investigation,
+                progress_callback=report_sim_progress,
             )
             job.status = "completed"
             job.progress_pct = 100

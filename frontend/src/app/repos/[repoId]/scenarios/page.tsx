@@ -12,6 +12,7 @@ export default function ScenarioComparisonPage() {
     Array<{
       scenario: ScenarioDetail;
       test_runs: Array<{
+        id?: string;
         run_role: string;
         exit_code: number;
         passed_count: number;
@@ -56,7 +57,7 @@ export default function ScenarioComparisonPage() {
         <Link href={`/repos/${repoId}`} className="text-xs text-sky-400 hover:underline">
           ← Back to Repository
         </Link>
-        <h1 className="mt-1 text-2xl font-bold text-white">Scenario Comparison Matrix</h1>
+        <h1 className="mt-1 text-2xl font-bold text-slate-900 dark:text-white">Scenario Comparison Matrix</h1>
       </div>
 
       {error && (
@@ -77,15 +78,19 @@ export default function ScenarioComparisonPage() {
             <thead className="bg-slate-900 text-xs uppercase text-slate-400">
               <tr>
                 <th className="px-4 py-3">Scenario</th>
-                <th className="px-4 py-3">Targets</th>
-                <th className="px-4 py-3">Status</th>
+                <th className="px-4 py-3">Package</th>
+                <th className="px-4 py-3">Target Version</th>
                 <th className="px-4 py-3">Static Risk</th>
                 <th className="px-4 py-3">Observed Risk</th>
+                <th className="px-4 py-3">Baseline Tests</th>
                 <th className="px-4 py-3">Upgraded Tests</th>
+                <th className="px-4 py-3">Final Status</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-800 bg-slate-950/60">
+            <tbody className="divide-y divide-slate-800 bg-slate-950/60 text-slate-200">
               {comparison.map(({ scenario, test_runs }) => {
+                const entries = Object.entries(scenario.target_packages);
+                const base = test_runs.find((r) => r.run_role === "baseline");
                 const upg = test_runs.find((r) => r.run_role === "upgraded");
                 return (
                   <tr key={scenario.id}>
@@ -95,18 +100,26 @@ export default function ScenarioComparisonPage() {
                       </Link>
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-slate-300">
-                      {JSON.stringify(scenario.target_packages)}
+                      {entries.map(([k]) => k).join(", ") || "—"}
                     </td>
-                    <td className="px-4 py-3 text-xs">{scenario.status}</td>
+                    <td className="px-4 py-3 font-mono text-xs text-sky-300">
+                      {entries.map(([, v]) => v).join(", ") || "—"}
+                    </td>
                     <td className="px-4 py-3 text-xs">
                       {scenario.static_risk_level ?? "—"} ({scenario.static_risk_score ?? 0} pts)
                     </td>
                     <td className="px-4 py-3 text-xs">{scenario.observed_risk_level ?? "pending"}</td>
                     <td className="px-4 py-3 text-xs">
-                      {upg
-                        ? `${upg.passed_count} passed / ${upg.failed_count} failed (exit ${upg.exit_code})`
+                      {base
+                        ? `${base.passed_count} pass / ${base.failed_count} fail`
                         : "Not run"}
                     </td>
+                    <td className="px-4 py-3 text-xs">
+                      {upg
+                        ? `${upg.passed_count} pass / ${upg.failed_count} fail`
+                        : "Not run"}
+                    </td>
+                    <td className="px-4 py-3 text-xs uppercase">{scenario.status}</td>
                   </tr>
                 );
               })}

@@ -53,6 +53,8 @@ export interface PackageNodeDTO {
   vulnerability_count: number;
   latest_version?: string | null;
   is_outdated?: boolean;
+  dependency_scope?: string;
+  dependency_group?: string | null;
 }
 
 export interface DependencyEdgeDTO {
@@ -73,6 +75,11 @@ export interface GraphResponse {
   nodes: PackageNodeDTO[];
   edges: DependencyEdgeDTO[];
   stats: Record<string, unknown>;
+  graph_status?: string;
+  status_message?: string;
+  group_nodes?: PackageNodeDTO[];
+  group_edges?: DependencyEdgeDTO[];
+  unresolved_details?: Array<{ package_name: string; reason: string }>;
 }
 
 export interface DashboardRiskPackage {
@@ -93,6 +100,7 @@ export interface DashboardSummary {
   critical_high_vulnerabilities: number;
   outdated_dependencies: number;
   pending_simulations: number;
+  completed_scenarios?: number;
   successful_scenarios: number;
   pending_approvals: number;
   vulnerability_count: number;
@@ -201,6 +209,7 @@ export interface VulnerabilitiesPortfolioResponse {
     complete_scans: number;
     incomplete_or_failed_scans: number;
     not_requested_scans: number;
+    incomplete_resolution_scans?: number;
   };
 }
 
@@ -302,7 +311,14 @@ export interface GeneratedReportRecord {
   status: string;
   payload_hash: string;
   markdown: string;
-  report_data: Record<string, unknown>;
+  report_data: {
+    structured_report?: {
+      executive_summary?: {
+        overall_status?: string;
+        summary?: string;
+      };
+    };
+  };
   created_at: string;
 }
 
@@ -473,6 +489,8 @@ export interface PackageVersionComparison {
   snapshot_id: string;
   package_name: string;
   current_version: string | null;
+  compared_version: string | null;
+  compatibility_status: "compared" | "candidate_unavailable";
   available_versions: string[];
   latest_version: string | null;
   metadata_error?: string | null;

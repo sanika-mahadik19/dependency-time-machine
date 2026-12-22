@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { AlertTriangle, ExternalLink, ShieldCheck } from "lucide-react";
@@ -34,34 +34,66 @@ export default function VulnerabilitiesPage() {
   const [severity, setSeverity] = useState("");
   const [repoId, setRepoId] = useState("");
   const [search, setSearch] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [sortBy, setSortBy] = useState<"severity" | "package_name" | "risk">("severity");
   const [sortDir, setSortDir] = useState<"desc" | "asc">("desc");
   const [selectedVuln, setSelectedVuln] = useState<PortfolioVulnerability | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search.trim());
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    let active = true;
+    dtmApi
+      .listRepositories()
+      .then((repoList) => {
+        if (active) setRepos(repoList.items);
+      })
+      .catch(() => {
+        // Primary vulnerability load surfaces auth/network errors
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!selectedVuln) return;
+    const handleKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSelectedVuln(null);
+    };
+    document.addEventListener("keydown", handleKey);
+    return () => document.removeEventListener("keydown", handleKey);
+  }, [selectedVuln]);
 
   const fetchAlerts = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     try {
-      const [vulns, repoList] = await Promise.all([
-        dtmApi.listPortfolioVulnerabilities({
-          severity: severity || undefined,
-          repo_id: repoId || undefined,
-          search: search.trim() || undefined,
-          sort_by: sortBy,
-          sort_dir: sortDir,
-        }),
-        dtmApi.listRepositories(),
-      ]);
+      const vulns = await dtmApi.listPortfolioVulnerabilities({
+        severity: severity || undefined,
+        repo_id: repoId || undefined,
+        search: debouncedSearch || undefined,
+        sort_by: sortBy,
+        sort_dir: sortDir,
+      });
+      if (seq !== requestSeqRef.current) return;
       setPayload(vulns);
-      setRepos(repoList.items);
       setError(null);
     } catch (err) {
+      if (seq !== requestSeqRef.current) return;
       setError(err instanceof Error ? err.message : "Failed to load OSV vulnerabilities");
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) setLoading(false);
     }
-  }, [severity, repoId, search, sortBy, sortDir]);
+  }, [severity, repoId, debouncedSearch, sortBy, sortDir]);
 
   useEffect(() => {
     void fetchAlerts();
@@ -189,14 +221,20 @@ export default function VulnerabilitiesPage() {
           <h2 className="text-base font-semibold text-slate-900 dark:text-white">
             {scanSummary && scanSummary.incomplete_or_failed_scans > 0 && scanSummary.complete_scans === 0
               ? "Vulnerability scan did not complete"
-              : "No matching vulnerability advisories"}
+              : scanSummary && (scanSummary.incomplete_resolution_scans ?? 0) > 0
+                ? "Dependency resolution was incomplete — vulnerability check is partial"
+                : "No matching vulnerability advisories"}
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
             {repos.length === 0
               ? "Ingest a Python repository to run OSV security lookups."
-              : scanSummary && scanSummary.not_requested_scans > 0 && scanSummary.complete_scans === 0
-                ? "Selected snapshot(s) were ingested offline without OSV scanning."
-                : `Verified ${scanSummary?.complete_scans ?? 0} completed OSV snapshot scan(s); 0 advisories match current filters.`}
+              : scanSummary && scanSummary.incomplete_or_failed_scans > 0
+                ? "OSV advisory retrieval failed or was incomplete for one or more snapshots; absence of findings cannot be guaranteed."
+                : scanSummary && scanSummary.not_requested_scans > 0 && scanSummary.complete_scans === 0
+                  ? "Selected snapshot(s) were ingested offline without OSV scanning."
+                  : scanSummary && (scanSummary.incomplete_resolution_scans ?? 0) > 0
+                    ? `Checked ${scanSummary.complete_scans} snapshot(s), but ${scanSummary.incomplete_resolution_scans} had incomplete dependency resolution.`
+                    : `Verified ${scanSummary?.complete_scans ?? 0} completed OSV snapshot scan(s); 0 advisories match current filters.`}
           </p>
         </div>
       ) : (
@@ -318,9 +356,9 @@ export default function VulnerabilitiesPage() {
             </div>
 
             <div className="flex flex-wrap gap-2 pt-2">
-              {selectedVuln.references.map((ref) => (
+              {selectedVuln.references.map((ref, idx) => (
                 <a
-                  key={ref.url}
+                  key={`${ref.label}-${ref.url}-${idx}`}
                   href={ref.url}
                   target="_blank"
                   rel="noreferrer"

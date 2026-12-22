@@ -17,7 +17,7 @@ from app.models.repository import Repository, Snapshot
 from app.models.simulation import Recommendation, UpgradeScenario
 
 
-def _risk_counts_from_vulns(vulns: list[VulnerabilityRecord], outdated_count: int) -> dict[str, int]:
+def _risk_counts_from_vulns(vulns: list[VulnerabilityRecord]) -> dict[str, int]:
     counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
     for v in vulns:
         sev = (v.severity.value if hasattr(v.severity, "value") else str(v.severity)).lower()
@@ -25,8 +25,6 @@ def _risk_counts_from_vulns(vulns: list[VulnerabilityRecord], outdated_count: in
             counts[sev] += 1
         else:
             counts["medium"] += 1
-    if outdated_count > 0:
-        counts["low"] += outdated_count
     return counts
 
 
@@ -99,32 +97,94 @@ def generate_repository_risk_report(
         else []
     )
 
-    risk_dist = _risk_counts_from_vulns(vulns, len(outdated_items))
+    risk_dist = _risk_counts_from_vulns(vulns)
     direct_count = sum(1 for n in nodes if n.is_direct)
     transitive_count = len(nodes) - direct_count
     osv_status = str((snap.stats or {}).get("vulnerability_data_status", "unknown"))
+    unresolved_count = int((snap.stats or {}).get("unresolved_count", 0))
+    resolution_ok = (snap.stats or {}).get("resolution_success") is True and unresolved_count == 0
+    vulnerable_pkg_count = len({v.package_name for v in vulns})
     generated_at = datetime.now(UTC).isoformat()
+
+    if not resolution_ok or osv_status != "available":
+        overall_health = "Verification incomplete"
+        health_reason = (
+            "Dependency resolution or vulnerability scanning was incomplete, so missing findings cannot guarantee full safety."
+        )
+    elif risk_dist["critical"] > 0 or risk_dist["high"] > 0:
+        overall_health = "Needs review"
+        health_reason = (
+            f"Found {risk_dist['critical'] + risk_dist['high']} high or critical security issue(s) that should be updated."
+        )
+    elif outdated_items:
+        overall_health = "Safe with warnings"
+        health_reason = f"No known critical/high vulnerabilities, though {len(outdated_items)} package(s) have newer versions."
+    else:
+        overall_health = "Safe based on available evidence"
+        health_reason = "All analyzed dependencies resolved cleanly with no known OSV vulnerabilities."
+
+    exec_sentence = (
+        f"Your repository contains {len(nodes)} dependencies ({direct_count} direct, {transitive_count} transitive). "
+        f"We found {vulnerable_pkg_count} vulnerable package(s), {len(outdated_items)} outdated package(s), and "
+        f"{unresolved_count} unresolved package(s). {health_reason}"
+    )
+
+    sec_findings_grouped = {"critical": [], "high": [], "medium": [], "low": []}
+    node_ver = {n.name: n.resolved_version for n in nodes}
+    for v in vulns:
+        sev = (v.severity.value if hasattr(v.severity, "value") else str(v.severity)).lower()
+        bucket = sev if sev in sec_findings_grouped else "medium"
+        fixed_str = ", ".join(v.fixed_versions[:3]) if v.fixed_versions else "None reported"
+        sec_findings_grouped[bucket].append(
+            {
+                "package_name": v.package_name,
+                "installed_version": node_ver.get(v.package_name) or "unknown",
+                "fixed_version": fixed_str,
+                "severity": bucket,
+                "advisory_id": v.advisory_id,
+                "explanation": v.summary or "Security advisory reported by OSV.",
+                "recommended_action": (
+                    f"Upgrade {v.package_name} to {fixed_str}"
+                    if v.fixed_versions
+                    else f"Review advisory {v.advisory_id} for mitigation steps"
+                ),
+            }
+        )
+
+    next_steps: list[str] = []
+    if not resolution_ok:
+        next_steps.append("Review unresolved dependencies or unsupported manifest warnings in Repository Details.")
+    if osv_status != "available":
+        next_steps.append("Re-run analysis with network access to complete OSV vulnerability verification.")
+    if risk_dist["critical"] + risk_dist["high"] > 0:
+        next_steps.append("Create an Upgrade Scenario to test updating high/critical vulnerable packages.")
+    if outdated_items:
+        next_steps.append("Inspect outdated direct packages and evaluate compatibility before upgrading.")
+    if not next_steps:
+        next_steps.append("Continue monitoring future commits for new advisories or dependency updates.")
 
     md = [
         f"# Repository Risk Report — {repo.name}",
-        f"- **Generated At:** {generated_at}",
+        "",
+        "## Executive Summary",
+        exec_sentence,
+        f"- **Overall Status:** {overall_health}",
+        f"- **Analyzed On:** {generated_at[:19].replace('T', ' ')} UTC",
         f"- **Source:** {repo.source_type} (`{repo.source_uri}`)",
-        f"- **Python Version:** {repo.python_version} • **Test Command:** `{repo.test_command}`",
-        f"- **Latest Snapshot:** `{snap.commit_sha[:12]}` ({snap.commit_message or 'Snapshot'})",
-        f"- **OSV Scan Status:** `{osv_status}`",
         "",
         "## 1. Dependency Summary",
-        f"- Total Resolved Packages: **{len(nodes)}** ({direct_count} direct, {transitive_count} transitive)",
-        f"- Outdated Direct Packages: **{len(outdated_items)}**",
-        f"- Risk Distribution (Vulnerabilities + Outdated): Critical={risk_dist['critical']}, High={risk_dist['high']}, Medium={risk_dist['medium']}, Low={risk_dist['low']}",
+        f"- Total Analyzed Dependencies: **{len(nodes)}** ({direct_count} direct, {transitive_count} transitive)",
+        f"- Outdated Dependencies: **{len(outdated_items)}**",
+        f"- Unresolved Dependencies: **{unresolved_count}**",
+        f"- Security Risk Counts: Critical={risk_dist['critical']}, High={risk_dist['high']}, Medium={risk_dist['medium']}, Low={risk_dist['low']}",
         "",
-        "## 2. Vulnerability Findings",
+        "## 2. Security Findings",
     ]
     if not vulns:
-        if osv_status == "available":
-            md.append("- No known OSV advisories matched resolved packages in this snapshot.")
+        if osv_status == "available" and resolution_ok:
+            md.append("- No known security vulnerabilities matched your resolved packages.")
         else:
-            md.append(f"- OSV scan status was `{osv_status}`; vulnerability absence cannot be verified.")
+            md.append(f"- Vulnerability verification is incomplete (`{osv_status}`); absence of findings cannot be guaranteed.")
     for v in vulns:
         sev = (v.severity.value if hasattr(v.severity, "value") else str(v.severity)).upper()
         fixed = ", ".join(v.fixed_versions) if v.fixed_versions else "None reported"
@@ -136,11 +196,13 @@ def generate_repository_risk_report(
         md.append("- No outdated packages detected in cached PyPI metadata.")
     for item in outdated_items:
         md.append(
-            f"- `{item['package_name']}`: current `{item['current_version']}` -> latest `{item['latest_version']}`"
+            f"- `{item['package_name']}`: installed `{item['current_version']}` -> latest `{item['latest_version']}`"
         )
 
     md.append("")
-    md.append("## 4. Upgrade Scenarios & Recommendations")
+    md.append("## 4. Upgrade Scenarios & Recommended Next Steps")
+    for step in next_steps:
+        md.append(f"- **Next Step:** {step}")
     if not scenarios:
         md.append("- No upgrade scenarios have been created for this repository yet.")
     for sc in scenarios:
@@ -148,7 +210,7 @@ def generate_repository_risk_report(
         s_risk = sc.static_risk_level.value if sc.static_risk_level else "—"
         o_risk = sc.observed_risk_level.value if sc.observed_risk_level else "not run"
         md.append(
-            f"- **{sc.name}** (`{st}`): targets `{sc.target_packages}`, static=`{s_risk}`, observed=`{o_risk}`"
+            f"- **{sc.name}** (`{st}`): targets `{', '.join(f'{k} {v}' for k, v in sc.target_packages.items())}`, initial risk=`{s_risk}`, sandbox result=`{o_risk}`"
         )
     for rec in recs[:6]:
         md.append(f"  - Recommendation #{rec.rank} ({rec.validation_status}): {rec.rationale}")
@@ -173,12 +235,30 @@ def generate_repository_risk_report(
             "direct": direct_count,
             "transitive": transitive_count,
             "outdated": len(outdated_items),
+            "unresolved": unresolved_count,
         },
         "risk_distribution": risk_dist,
         "vulnerability_count": len(vulns),
         "outdated_packages": outdated_items,
         "scenario_count": len(scenarios),
         "generated_at": generated_at,
+        "structured_report": {
+            "executive_summary": {
+                "repository_name": repo.name,
+                "analysis_date": generated_at,
+                "overall_status": overall_health,
+                "summary": exec_sentence,
+                "total_dependencies": len(nodes),
+                "direct_dependencies": direct_count,
+                "transitive_dependencies": transitive_count,
+                "vulnerable_dependencies": vulnerable_pkg_count,
+                "outdated_dependencies": len(outdated_items),
+                "unresolved_dependencies": unresolved_count,
+                "upgrade_recommendation": overall_health,
+            },
+            "security_findings": sec_findings_grouped,
+            "recommended_next_steps": next_steps,
+        },
     }
 
     row = GeneratedReport(
@@ -288,7 +368,7 @@ def generate_portfolio_risk_report(db: Session, *, owner: User) -> GeneratedRepo
         key=lambda item: (item["critical_high"], item["vulnerabilities"], item["outdated"]),
         reverse=True,
     )
-    portfolio_risk = _risk_counts_from_vulns(vulns, total_outdated)
+    portfolio_risk = _risk_counts_from_vulns(vulns)
     direct_total = sum(1 for n in nodes if n.is_direct)
     completed_scenarios = [
         sc
@@ -296,14 +376,47 @@ def generate_portfolio_risk_report(db: Session, *, owner: User) -> GeneratedRepo
         if (sc.status.value if hasattr(sc.status, "value") else str(sc.status)) == "completed"
     ]
     generated_at = datetime.now(UTC).isoformat()
+    unresolved_total = sum(int((s.stats or {}).get("unresolved_count", 0)) for s in latest_by_repo.values())
+    incomplete_osv_repos = sum(
+        1
+        for s in latest_by_repo.values()
+        if (s.stats or {}).get("vulnerability_data_status") != "available"
+    )
+    incomplete_resolution_repos = sum(
+        1
+        for s in latest_by_repo.values()
+        if (s.stats or {}).get("resolution_success") is not True
+        or int((s.stats or {}).get("unresolved_count", 0)) > 0
+    )
+    missing_snapshot_repos = len(repos) - len(latest_by_repo)
+    vuln_pkg_total = len({v.package_name for v in vulns})
+    portfolio_status = (
+        "Needs review"
+        if portfolio_risk["critical"] + portfolio_risk["high"] > 0
+        else "Verification incomplete"
+        if incomplete_osv_repos > 0
+        or incomplete_resolution_repos > 0
+        or missing_snapshot_repos > 0
+        else "Safe with warnings"
+        if total_outdated > 0
+        else "Safe based on available evidence"
+    )
+    portfolio_sentence = (
+        f"Across {len(repos)} repository(s), you have {len(nodes)} dependencies ({direct_total} direct, {len(nodes) - direct_total} transitive), "
+        f"{vuln_pkg_total} vulnerable package(s), {total_outdated} outdated package(s), and {unresolved_total} unresolved dependency item(s). "
+        f"Vulnerability verification is incomplete for {incomplete_osv_repos} repository(s), dependency resolution is incomplete for {incomplete_resolution_repos}, and {missing_snapshot_repos} repository(s) have no snapshot."
+    )
 
     md = [
         "# Portfolio Dependency & Risk Report",
         f"- **Generated At:** {generated_at}",
         f"- **Owner:** {owner.full_name} ({owner.email})",
         f"- **Total Repositories:** {len(repos)} ({len(latest_by_repo)} with snapshots)",
+        f"- **Repositories Without Snapshots:** {missing_snapshot_repos}",
         f"- **Dependencies Analyzed:** {len(nodes)} total ({direct_total} direct, {len(nodes) - direct_total} transitive)",
         f"- **Outdated Packages:** {total_outdated}",
+        f"- **Incomplete OSV Scans:** {incomplete_osv_repos}",
+        f"- **Incomplete Dependency Resolution:** {incomplete_resolution_repos}",
         f"- **Portfolio Risk Summary:** Critical={portfolio_risk['critical']}, High={portfolio_risk['high']}, Medium={portfolio_risk['medium']}, Low={portfolio_risk['low']}",
         "",
         "## 1. Repository Risk Ranking",
@@ -339,11 +452,39 @@ def generate_portfolio_risk_report(db: Session, *, owner: User) -> GeneratedRepo
         "direct_dependencies": direct_total,
         "transitive_dependencies": len(nodes) - direct_total,
         "outdated_packages": total_outdated,
+        "incomplete_osv_repositories": incomplete_osv_repos,
+        "incomplete_resolution_repositories": incomplete_resolution_repos,
+        "repositories_without_snapshots": missing_snapshot_repos,
         "vulnerability_count": len(vulns),
         "risk_distribution": portfolio_risk,
         "repository_comparison": repo_comparison,
         "completed_scenarios": len(completed_scenarios),
         "generated_at": generated_at,
+        "structured_report": {
+            "executive_summary": {
+                "repository_name": f"Portfolio ({len(repos)} repositories)",
+                "analysis_date": generated_at,
+                "overall_status": portfolio_status,
+                "summary": portfolio_sentence,
+                "total_dependencies": len(nodes),
+                "direct_dependencies": direct_total,
+                "transitive_dependencies": len(nodes) - direct_total,
+                "vulnerable_dependencies": vuln_pkg_total,
+                "outdated_dependencies": total_outdated,
+                "unresolved_dependencies": unresolved_total,
+                "upgrade_recommendation": portfolio_status,
+            },
+            "recommended_next_steps": [
+                "Review repositories ranked highest by critical/high vulnerabilities first.",
+                "Run upgrade simulations in isolated sandboxes before approving updates.",
+                *(
+                    ["Re-run vulnerability scans and resolve remaining dependencies before treating the portfolio as fully verified."]
+                    if incomplete_osv_repos > 0 or incomplete_resolution_repos > 0
+                    or missing_snapshot_repos > 0
+                    else []
+                ),
+            ],
+        },
     }
 
     row = GeneratedReport(
